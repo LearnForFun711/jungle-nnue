@@ -17,6 +17,7 @@
 // The den-entry rule is not a matter of interpretation, so the number is
 // either 100% or the harness is wrong.
 #include <cstdio>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,7 @@ using namespace jungle;
 int main(int argc, char** argv) {
     int games = 30;
     double time_limit = 0.2;
+    int random_plies = 4;
     std::string nnue;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -39,20 +41,40 @@ int main(int argc, char** argv) {
         if (a == "--games") games = std::stoi(next());
         else if (a == "--time") time_limit = std::stod(next());
         else if (a == "--nnue") nnue = next();
+        else if (a == "--random-plies") random_plies = std::stoi(next());
     }
 
     EngineConfig cfg;
     cfg.time_limit = time_limit;
-    if (!nnue.empty()) cfg.nnue_path = nnue;
+    if (!nnue.empty()) {
+        cfg.nnue_path = nnue;
+        cfg.use_nnue = true;
+    }
 
     Engine red_engine(cfg), black_engine(cfg);
 
     int agree = 0, disagree = 0, draws = 0;
     int den = 0, no_moves = 0;
+    std::mt19937_64 rng(20261204ULL);
 
     for (int g = 0; g < games; ++g) {
+        red_engine.clear();
+        black_engine.clear();
         Position pos;
         std::vector<uint64_t> history;
+        for (int p = 0; p < random_plies; ++p) {
+            Move buf[128];
+            int n = generate_moves(pos, buf);
+            if (n == 0) break;
+            Move safe[128];
+            int ns = 0;
+            for (int k = 0; k < n; ++k) {
+                if (terrain().den_owner[buf[k].to] != opposite_color(pos.stm))
+                    safe[ns++] = buf[k];
+            }
+            if (ns == 0) break;
+            make_move(pos, safe[rng() % ns]);
+        }
         GameResult r = play_game(red_engine, black_engine, history, pos);
 
         if (r.cause == END_REPETITION || r.cause == END_LENGTH) { ++draws; continue; }

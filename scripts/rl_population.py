@@ -382,6 +382,20 @@ class Loop:
         champion = population[ranked[0]["index"]]
         champion_net, champion_ckpt = champion[1], champion[2]
 
+        # Leave the current champion network at a stable path.  Everything
+        # downstream -- the notebook's final match, the download archive, a
+        # later run -- wants "the champion" without having to reproduce the
+        # league's ranking, and the candidate's own name is an internal one
+        # such as g003-1/net.nnue.
+        out_champion = os.path.join(args.out, "champion.nnue")
+        try:
+            if (os.path.exists(champion_net)
+                    and os.path.abspath(champion_net) != os.path.abspath(out_champion)):
+                shutil.copyfile(champion_net, out_champion)
+        except OSError as exc:
+            print(f"    could not copy the champion to {out_champion}: {exc}",
+                  flush=True)
+
         # 3. the data: the champion plays itself.  The games are the reward.
         data_glob = self.generate_data(champion_net, gen)
 
@@ -508,8 +522,21 @@ def main():
                             "--checkpoint", ck, "--out", net], cwd=ROOT, check=True)
         population.append((f"mutant{m}", net, ck))
 
+    # The stable path the notebook and the download archive read.  Do it
+    # before the loop as well, so a zero-generation run still leaves a
+    # champion behind.
+    out_champion = os.path.join(args.out, "champion.nnue")
+    if (os.path.exists(champion_net)
+            and os.path.abspath(champion_net) != os.path.abspath(out_champion)):
+        shutil.copyfile(champion_net, out_champion)
+
     for gen in range(args.generations):
         population = loop.generation(gen, population)
+
+    # Write the history even when --generations is 0, so the notebook's
+    # plotting cell has a file to read.
+    with open(os.path.join(args.out, "history.json"), "w") as f:
+        json.dump({"generations": loop.history}, f, indent=2)
 
     print(f"\n==> the loop is finished.  History in {args.out}/history.json")
     return 0

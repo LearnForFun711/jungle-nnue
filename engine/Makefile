@@ -20,6 +20,7 @@ endif
 
 TOOLS := selfplay match dump_moves bench eval_nnue nnue_check teacher_probe nnue_ref game_check
 LIB   := libjungle
+TEACHER_LIB := libteacher_mcts
 
 # The GPU teacher.  These are the same code the CUDA extension compiles, but
 # built for the CPU: the portable core has to be testable on a machine
@@ -30,9 +31,11 @@ GPU_SRCS  := gpu/gpu_parity.cpp gpu/gpu_selfplay_cpu.cpp gpu/gpu_teacher_probe.c
 
 ifeq ($(shell uname),Darwin)
   LIBFILE := $(BUILD)/$(LIB).dylib
+  TEACHER_LIBFILE := $(BUILD)/$(TEACHER_LIB).dylib
   LIBFLAGS := -dynamiclib
 else
   LIBFILE := $(BUILD)/$(LIB).so
+  TEACHER_LIBFILE := $(BUILD)/$(TEACHER_LIB).so
   LIBFLAGS := -shared
 endif
 
@@ -40,13 +43,17 @@ endif
 # it is harmless there, but Linux refuses to link the library without it.
 LIBFLAGS += -fPIC
 
-all: $(addprefix $(BUILD)/,$(TOOLS)) $(LIBFILE)
+all: $(addprefix $(BUILD)/,$(TOOLS)) $(LIBFILE) $(TEACHER_LIBFILE)
 
 $(BUILD)/%: tools/%.cpp $(wildcard src/*.hpp)
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ $< $(LDFLAGS) -lpthread
 
 $(LIBFILE): tools/jungle_api.cpp $(wildcard src/*.hpp)
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(LIBFLAGS) -o $@ $< $(LDFLAGS) -lpthread
+
+$(TEACHER_LIBFILE): tools/teacher_mcts_api.cpp $(wildcard src/*.hpp)
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(LIBFLAGS) -o $@ $< $(LDFLAGS) -lpthread
 

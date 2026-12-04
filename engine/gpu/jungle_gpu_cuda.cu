@@ -291,8 +291,10 @@ __global__ void selfplay_kernel(GameMem* mems, const Net* const* nets,
         for (int p = 0; p < total; ++p) {
             const Request& r = my_queue[p];
             // The network that plays the side to move in this position.
-            const float value = nnue_eval_batch(*nets[r.net_id], r.board, int(r.stm),
-                                                shared_ft, shared_h0, shared_h1);
+            const float raw = nnue_eval_batch(*nets[r.net_id], r.board, int(r.stm),
+                                              shared_ft, shared_h0, shared_h1);
+            const float value = teacher_leaf_value(
+                raw, float(cfg->leaf_scale), float(cfg->value_scale));
             if (lane == 0) values[size_t(r.game) * MAX_CHILDREN + r.child] = value;
             __syncwarp();
         }
@@ -320,7 +322,7 @@ __global__ void selfplay_kernel(GameMem* mems, const Net* const* nets,
             // The result, from Red's point of view: +1 Red won, 0 draw,
             // -1 Black won.
             out_results[game_index] = game.result;
-            game_index += 32;
+            game_index += gridDim.x * blockDim.x;
             have_game = game_index < num_games;
             if (have_game)
                 game.start(&mems[game_index], geom, cfg,

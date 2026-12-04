@@ -127,7 +127,7 @@ def main():
     if n < 1000:
         print(f"WARNING: only {n} positions; this will not produce a usable network")
 
-    tr_idx, va_idx = split_indices(n, args.val_fraction, args.seed)
+    tr_idx, va_idx = split_indices(n, args.val_fraction, args.seed, ply=ply)
     # Keep the board as uint8: 63 bytes per position instead of 504.  It is
     # widened to int64 per batch, which is where the feature indices need it.
     board_t = torch.from_numpy(board)
@@ -279,12 +279,24 @@ def main():
     for name, layer in layers:
         w_group = {"params": [layer.weight], "lr": layer_lr(layer, name),
                    "base_lr": layer_lr(layer, name), "name": f"{name}.weight"}
+        # Biases were previously omitted from param_groups, leaving every hidden
+        # bias frozen at 64.0 and out.bias frozen at 0.0 throughout training.
+        b_lr = args.lr * (10.0 if name != "out" else 1.0)
+        b_group = {"params": [layer.bias], "lr": b_lr,
+                   "base_lr": b_lr, "name": f"{name}.bias", "weight_decay": 0.0}
         # The gain is not quantised, so it keeps the plain learning rate.
         g_group = {"params": [layer.log_gain], "lr": args.lr,
-                   "base_lr": args.lr, "name": f"{name}.gain"}
+                   "base_lr": args.lr, "name": f"{name}.gain", "weight_decay": 0.0}
         param_groups.append(w_group)
+        param_groups.append(b_group)
         param_groups.append(g_group)
         layer_groups.append((name, layer, w_group))
+
+    # Guard: every trainable parameter MUST belong to the optimizer.
+    opt_param_ids = {id(p) for g in param_groups for p in g["params"]}
+    missing = [n for n, p in model.named_parameters() if p.requires_grad and id(p) not in opt_param_ids]
+    if missing:
+        raise RuntimeError(f"parameters missing from optimizer: {missing}")
 
     opt = torch.optim.AdamW(param_groups, lr=args.lr, weight_decay=1e-4,
                             betas=(0.9, 0.95))
@@ -348,15 +360,15 @@ def main():
         for i in range(0, max(len(perm) - args.batch + 1, 1), args.batch):
             idx = perm[i:i + args.batch]
             if resident:
-                ti = torch.from_numpy(idx).to(device, non_blocking=True)
+                ti = torch.from_numpy(idx).to(device)
                 b = board_all[ti].long()
                 s = stm_all[ti]
                 y = target_all[ti]
                 wgt = weight_all[ti]
             else:
                 ti = torch.from_numpy(idx)
-                b = board_t[ti].to(device, non_blocking=True).long()
-                s = stm_t[ti].to(device, non_blocking=True)
+                b = board_t[ti].to(device).long()
+                s = stm_t[ti].to(device)
                 y = target_all[ti.to(device)]
                 wgt = weight_all[ti.to(device)]
 

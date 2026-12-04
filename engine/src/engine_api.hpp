@@ -23,7 +23,8 @@ struct EngineConfig {
 
     bool   use_nnue = false;
     std::string nnue_path;
-    float  nnue_scale = 10.0f;  // multiplies the network's value
+    float  nnue_scale = 10.0f;  // multiplies the network's value (v3 default 10, v4 default 1)
+    bool   nnue_scale_override = false;
 
     // alpha-beta
     double time_limit = 1.0;   // seconds per move
@@ -46,6 +47,7 @@ public:
     explicit Engine(const EngineConfig& cfg)
         : cfg_(cfg) {
         ev_.value_scale = cfg_.nnue_scale;
+        ev_.value_scale_override = cfg_.nnue_scale_override;
         if (cfg_.use_nnue && !cfg_.nnue_path.empty()) {
             if (!nnue_load(cfg_.nnue_path, ev_.net)) {
                 ev_.net = NnueNetwork();
@@ -67,6 +69,11 @@ public:
         }
     }
 
+    void clear() {
+        if (searcher_) searcher_->clear();
+        if (mcts_) mcts_->reset();
+    }
+
     // `banned` holds moves the search must not play (the caller may know
     // something about the game's history that the engine does not).
     Move best_move(Position& pos, std::vector<uint64_t>& history,
@@ -78,11 +85,13 @@ public:
             limits.max_depth = 64;
             limits.banned = banned;
             SearchResult r = searcher_->search(pos, limits, history);
+            last_score_ = r.score;
             last_nodes_ = r.nodes;
             last_depth_ = r.depth;
             return r.move;
         }
         MctsResult r = mcts_->search(pos, rng_);
+        last_score_ = int(std::lround(r.value * 1000.0));
         if (cfg_.mcts_temperature > 0.0) return sample_by_visits(r, cfg_.mcts_temperature);
         return r.best;
     }

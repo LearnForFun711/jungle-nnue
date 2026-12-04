@@ -23,6 +23,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "train"))
 
 from model import JungleNNUE, make_features  # noqa: E402
+from model_v4 import StockfishJungleNNUE  # noqa: E402
 from export_nnue import export  # noqa: E402
 
 ENGINE_BUILD = os.path.join(ROOT, "engine", "build")
@@ -75,12 +76,28 @@ def main():
     net_path = args.net or os.path.join(ROOT, "build", "verify.nnue")
     os.makedirs(os.path.dirname(net_path), exist_ok=True)
 
-    ckpt = torch.load(args.checkpoint, map_location="cpu")
-    model = JungleNNUE(ckpt.get("ft_hidden", 512), ckpt.get("hidden", 256))
-    model.load_state_dict(ckpt["model"])
-    model.eval()
-    info = export(model, net_path)
-    print(f"exported {net_path} ({info['bytes']/1024:.1f} KiB)")
+    ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    is_v4 = ckpt.get("version") == 4
+    if is_v4:
+        cfg = ckpt.get("config", {})
+        model = StockfishJungleNNUE(
+            ft_hidden=cfg.get("ft_hidden", ckpt.get("ft_hidden", 256)),
+            h1_hidden=cfg.get("h1_hidden", ckpt.get("h1_hidden", 32)),
+            h2_hidden=cfg.get("h2_hidden", ckpt.get("h2_hidden", 32)),
+            qa=cfg.get("qa", 128),
+            qb=cfg.get("qb", 64),
+            eval_scale=cfg.get("eval_scale", 400.0),
+        )
+        model.load_state_dict(ckpt["model"])
+        model.eval()
+        info = model.export_v4(net_path)
+        print(f"exported v4 {net_path} ({info['bytes']/1024:.1f} KiB)")
+    else:
+        model = JungleNNUE(ckpt.get("ft_hidden", 512), ckpt.get("hidden", 256))
+        model.load_state_dict(ckpt["model"])
+        model.eval()
+        info = export(model, net_path)
+        print(f"exported v3 {net_path} ({info['bytes']/1024:.1f} KiB)")
 
     fens = random_positions(args.positions)
     board = np.zeros((len(fens), 63), dtype=np.int64)
@@ -106,8 +123,13 @@ def main():
     b = torch.from_numpy(board)
     s = torch.from_numpy(stm)
     with torch.no_grad():
-        fr, fb = make_features(b, s)
-        v = model(fr, fb, s)
+        if is_v4:
+            v = model.forward_quantized(b, s)
+            v_float = model(b, s).numpy()
+        else:
+            fr, fb = make_features(b, s)
+            v = model(fr, fb, s)
+            v_float = None
     torch_vals = v.numpy()
 
     proc = subprocess.run([args.binary, net_path], input="\n".join(fens) + "\n",
@@ -122,7 +144,11 @@ def main():
     print(f"positions: {len(fens)}")
     print(f"max |torch - cpp| = {diff.max():.6f}")
     print(f"mean |torch - cpp| = {diff.mean():.6f}")
-    if diff.max() > 1e-3:
+    if v_float is not None:
+        qgap = np.abs(v_float - cpp_stm)
+        print(f"float-vs-quantized MAE = {qgap.mean():.3f} cp (max {qgap.max():.3f} cp)")
+    tol = 1e-2 if is_v4 else 1e-3  # v4 is in centipawns (~1000x larger units)
+    if diff.max() > tol:
         worst = int(np.argmax(diff))
         print(f"WORST position {worst}: fen={fens[worst]}")
         print(f"  torch {torch_stm[worst]:.6f}  cpp {cpp_stm[worst]:.6f}")

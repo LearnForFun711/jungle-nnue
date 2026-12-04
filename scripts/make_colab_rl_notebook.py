@@ -415,7 +415,9 @@ TRAIN_MINUTES = float(os.environ.get("TRAIN_MINUTES", "10"))
 RESULT_WEIGHT = float(os.environ.get("RESULT_WEIGHT", "0.75"))
 
 cmd = [sys.executable, "scripts/rl_population.py",
-       "--champion", os.path.join(RL, "champion.pt"),
+       # --champion is the exported network (.nnue), not the checkpoint:
+       # the loop reads it as a net and derives champion.pt next to it.
+       "--champion", CHAMPION,
        "--out", RL,
        "--generations", str(GENERATIONS),
        "--population", str(POPULATION),
@@ -489,10 +491,10 @@ cell 3 passed before believing anything here.
     code("""
 import json, os, subprocess, sys
 
-CHAMPION_NET = os.path.join(RL, "champion.pt").replace(".pt", ".nnue")
+# rl_population writes the champion to champion.nnue next to the checkpoint.
+# Older runs may not have it, so fall back to the first exported candidate.
+CHAMPION_NET = os.path.join(RL, "champion.nnue")
 if not os.path.exists(CHAMPION_NET):
-    # The loop exports every candidate; the champion is the one the league
-    # picked.  If it was not copied out, take the best one.
     import glob
     cands = sorted(glob.glob(os.path.join(RL, "nets", "**", "*.nnue"), recursive=True))
     CHAMPION_NET = cands[0] if cands else CHAMPION
@@ -527,16 +529,22 @@ import json, os, shutil, zipfile
 from google.colab import files
 
 zip_path = "/content/rl.zip"
+# A dict keyed by path: a file can be named more than once (the champion is
+# also in the loop's own directory), and a zip with duplicate names is a
+# zip that unpacks unpredictably.
+members = {}
+for f in [CHAMPION_NET,
+          os.path.join(RL, "history.json"),
+          "/content/rl-history.png"]:
+    if os.path.exists(f):
+        members[f] = os.path.basename(f)
+for f in sorted(os.listdir(RL)):
+    p = os.path.join(RL, f)
+    if os.path.isfile(p) and f.endswith(".nnue"):
+        members[p] = f
 with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
-    for f in [CHAMPION_NET,
-              os.path.join(RL, "history.json"),
-              "/content/rl-history.png"]:
-        if os.path.exists(f):
-            z.write(f, os.path.basename(f))
-    for f in sorted(os.listdir(RL)):
-        p = os.path.join(RL, f)
-        if os.path.isfile(p) and f.endswith(".nnue"):
-            z.write(p, f)
+    for path, name in members.items():
+        z.write(path, name)
 files.download(zip_path)
 """),
 ]

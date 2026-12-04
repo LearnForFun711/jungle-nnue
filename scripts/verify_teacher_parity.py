@@ -16,6 +16,7 @@ Exit code 0 means they agree.
 """
 import argparse
 import csv
+import glob
 import os
 import subprocess
 import sys
@@ -63,7 +64,15 @@ def main():
             print(f"FAIL: {path} is missing -- run 'make -C engine gpu' first")
             return 1
 
-    common = ["--shard", args.shard, "--positions", str(args.positions),
+    shard_files = sorted(glob.glob(args.shard)) if any(ch in args.shard for ch in "*?[") else [args.shard]
+    if not shard_files:
+        print(f"FAIL: no shard files matched {args.shard!r}")
+        return 1
+    shard_flags = []
+    for sf in shard_files:
+        shard_flags += ["--shard", sf]
+
+    common = shard_flags + ["--positions", str(args.positions),
               "--sims", str(args.sims), "--seed", str(args.seed),
               "--dirichlet-eps", "0", "--out"]
     if not run([engine_probe] + common + [engine_csv] + ["--nnue", args.net,

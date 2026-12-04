@@ -41,6 +41,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from model import JungleNNUE  # noqa: E402
+from model_v4 import StockfishJungleNNUE  # noqa: E402
 
 MAGIC = b"JNNUE\x00\x00\x00"
 NUM_BUCKETS = 16
@@ -162,14 +163,29 @@ def main():
     ap.add_argument("--check", default="", help="also print a checksum of the weights")
     args = ap.parse_args()
 
-    ckpt = torch.load(args.checkpoint, map_location="cpu")
-    model = JungleNNUE(ckpt.get("ft_hidden", 512), ckpt.get("hidden", 256))
-    model.load_state_dict(ckpt["model"])
-    model.eval()
-
-    info = export(model, args.out)
-    print(f"exported {args.out}: {info['bytes']/1024:.1f} KiB "
-          f"(ft_hidden={info['ft_hidden']}, hidden={info['hidden']})")
+    ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    if ckpt.get("version") == 4:
+        cfg = ckpt.get("config", {})
+        model = StockfishJungleNNUE(
+            ft_hidden=cfg.get("ft_hidden", ckpt.get("ft_hidden", 256)),
+            h1_hidden=cfg.get("h1_hidden", ckpt.get("h1_hidden", 32)),
+            h2_hidden=cfg.get("h2_hidden", ckpt.get("h2_hidden", 32)),
+            qa=cfg.get("qa", 128),
+            qb=cfg.get("qb", 64),
+            eval_scale=cfg.get("eval_scale", 400.0),
+        )
+        model.load_state_dict(ckpt["model"])
+        model.eval()
+        info = model.export_v4(args.out)
+        print(f"exported v4 {args.out}: {info['bytes']/1024:.1f} KiB "
+              f"(ft={info['ft_hidden']}, h1={info['h1_hidden']}, h2={info['h2_hidden']})")
+    else:
+        model = JungleNNUE(ckpt.get("ft_hidden", 512), ckpt.get("hidden", 256))
+        model.load_state_dict(ckpt["model"])
+        model.eval()
+        info = export(model, args.out)
+        print(f"exported v3 {args.out}: {info['bytes']/1024:.1f} KiB "
+              f"(ft_hidden={info['ft_hidden']}, hidden={info['hidden']})")
     if args.check:
         w = torch.cat([p.detach().flatten() for p in model.parameters()])
         print(f"  weight checksum: {float(w.sum()):.6f}  absmax {float(w.abs().max()):.4f}")

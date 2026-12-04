@@ -68,4 +68,12 @@ echo "==> every call the device code makes is a device call"
 python3 scripts/check_device_calls.py
 
 echo
+echo "==> AlphaZero/KataGo Teacher -> Stockfish NNUE v4 Student pipeline tests"
+python3 scripts/test_pipeline.py
+
+echo
+echo "==> every Colab notebook parses"
+python3 scripts/verify_notebook.py
+
+echo
 echo "==> all checks passed"

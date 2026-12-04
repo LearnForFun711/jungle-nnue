@@ -9,6 +9,7 @@ build/
 # datasets and models (regenerable, and large)
 data/
 *.bin
+*.jbin
 *.nnue
 runs/
 *.pt

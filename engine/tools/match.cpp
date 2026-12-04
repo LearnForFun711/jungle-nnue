@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -34,12 +35,37 @@ struct Options {
     int    threads = 1;
     uint64_t seed = 987654321;
     int    max_ply = 200;
+    int    random_plies = 6;   // paired random opening plies (0 = start pos)
 
     // Engine A
     EngineConfig a;
     // Engine B
     EngineConfig b;
 };
+
+// Generate a deterministic paired random opening position (avoiding immediate
+// den entries) so game 2k and 2k+1 play the exact same opening with swapped
+// colours -- eliminating duplicate deterministic games and reducing variance.
+Position make_opening(uint64_t seed, int pair_idx, int random_plies) {
+    Position pos;
+    if (random_plies <= 0) return pos;
+    std::mt19937_64 rng(seed ^ (uint64_t(pair_idx + 1) * 0x9E3779B97F4A7C15ULL));
+    for (int p = 0; p < random_plies; ++p) {
+        Move buf[128];
+        const int n = generate_moves(pos, buf);
+        if (n == 0) break;
+        Move safe[128];
+        int ns = 0;
+        for (int i = 0; i < n; ++i) {
+            if (terrain().den_owner[buf[i].to] != opposite_color(pos.stm))
+                safe[ns++] = buf[i];
+        }
+        if (ns == 0) break;
+        make_move(pos, safe[rng() % ns]);
+    }
+    pos.ply = 0;  // match max_ply counts plies played by the engines
+    return pos;
+}
 
 double elo_from_score(double s) {
     if (s <= 0.0) return -800.0;
@@ -91,7 +117,7 @@ EngineConfig parse_engine(const std::string& spec, const Options& o) {
             else if (op.key == "widen") c.mcts_widening = std::stod(op.value);
             else if (op.key == "agg") c.mcts_leaf_agg = std::stoi(op.value);
             else if (op.key == "nnue") { c.use_nnue = true; c.nnue_path = op.value; }
-            else if (op.key == "scale") c.nnue_scale = std::stof(op.value);
+            else if (op.key == "scale") { c.nnue_scale = std::stof(op.value); c.nnue_scale_override = true; }
         }
         return c;
     }
@@ -103,6 +129,7 @@ EngineConfig parse_engine(const std::string& spec, const Options& o) {
             c.nnue_path = op.has_value ? op.value : o.a.nnue_path;
         } else if (op.key == "scale") {
             c.nnue_scale = std::stof(op.value);
+            c.nnue_scale_override = true;
         }
     }
     return c;
@@ -122,6 +149,7 @@ int main(int argc, char** argv) {
         else if (a == "--threads") o.threads = std::stoi(next());
         else if (a == "--seed") o.seed = std::stoull(next());
         else if (a == "--max-ply") o.max_ply = std::stoi(next());
+        else if (a == "--random-plies") o.random_plies = std::stoi(next());
         else if (a == "--engine-a") engine_a = next();
         else if (a == "--engine-b") engine_b = next();
         else if (a == "--nnue") o.a.nnue_path = next();
@@ -146,6 +174,7 @@ int main(int argc, char** argv) {
 
     const int threads = std::max(1, o.threads);
     std::atomic<int> a_wins{0}, b_wins{0}, draws{0}, done{0};
+    std::atomic<int> a_red_wins{0}, a_black_wins{0};
     std::atomic<int> decisive_a{0}, decisive_b{0};
     std::atomic<int> end_den{0}, end_nomoves{0}, end_rep{0}, end_len{0};
     std::atomic<long long> total_plies{0};
@@ -157,13 +186,15 @@ int main(int argc, char** argv) {
 
     auto worker = [&](int tid) {
         Engine ea(o.a), eb(o.b);
-        Stats a_stats, b_stats;
         for (int g = tid; g < o.games; g += threads) {
+            ea.clear();
+            eb.clear();
+            Stats a_stats, b_stats;
             const bool a_is_red = ((g & 1) == 0);
             Engine& red_engine   = a_is_red ? ea : eb;
             Engine& black_engine = a_is_red ? eb : ea;
 
-            Position pos;
+            Position pos = make_opening(o.seed, g / 2, o.random_plies);
             std::vector<uint64_t> history;
             GameResult gr = play_game(red_engine, black_engine, history, pos,
                                        a_is_red ? &a_stats : &b_stats,
@@ -175,7 +206,12 @@ int main(int argc, char** argv) {
                 const bool a_won = (gr.result > 0) == a_is_red;
                 outcome = a_won ? 1 : -1;
             }
-            if (outcome > 0) { ++a_wins; ++decisive_a; }
+            if (outcome > 0) {
+                ++a_wins;
+                ++decisive_a;
+                if (a_is_red) ++a_red_wins;
+                else ++a_black_wins;
+            }
             else if (outcome < 0) { ++b_wins; ++decisive_b; }
             else ++draws;
 
@@ -219,7 +255,10 @@ int main(int argc, char** argv) {
     std::printf("  \"engine_a\": \"%s\",\n", engine_a.c_str());
     std::printf("  \"engine_b\": \"%s\",\n", engine_b.c_str());
     std::printf("  \"games\": %d,\n", n);
+    std::printf("  \"random_plies\": %d,\n", o.random_plies);
     std::printf("  \"a_wins\": %d,\n", aw);
+    std::printf("  \"a_as_red_wins\": %d,\n", a_red_wins.load());
+    std::printf("  \"a_as_black_wins\": %d,\n", a_black_wins.load());
     std::printf("  \"b_wins\": %d,\n", bw);
     std::printf("  \"draws\": %d,\n", dr);
     std::printf("  \"score_a\": %.4f,\n", mean);

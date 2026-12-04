@@ -1,22 +1,51 @@
 # Jungle Chess NNUE
 
-An open-source Jungle Chess (鬥獸棋 / 斗兽棋) engine built around a
-Stockfish-style neural network.
-
-The project is a complete, reproducible pipeline:
+An open-source Jungle Chess (鬥獸棋 / 斗兽棋) engine built around an
+**AlphaZero/KataGo MCTS + RL Teacher** distilled into a **Stockfish-style NNUE v4 Student**.
 
 ```
-   MCTS teacher  ──►  self-play data  ──►  PyTorch NNUE  ──►  int8 binary
-   (PUCT search)      (compact shards)     (quantisation-aware)   (engine reads it)
-                                                        │
-                                                        ▼
-                                            alpha-beta + NNUE  ──►  plays Jungle
+   Phase 1 (A100 40GB):  C++ Batched MCTS + SE-ResNet RL  ──►  best_teacher.pt
+                         (252-action Policy + WDL Value)
+                                       │
+   Phase 2 (A100 40GB):  Teacher self-play (diverse, quiet-flagged .jbin shards)
+                                       │
+   Phase 3 (A100 40GB):  Stockfish WDL NNUE v4 Training  ──►  net_student.nnue
+                         ((1008->FT)x2 -> SCReLU -> H1 -> H2 -> 1 + PSQT, int16/int8)
+                                       │
+   Phase 4 (C++ engine): Iterative-deepening Alpha-Beta + incremental NNUE v4
 ```
 
-Everything is in this repository: the C++ engine, the teacher, the dataset
-format, the training code and the evaluation harness.  There are no external
-dependencies for the engine itself and no external datasets — the network is
-trained entirely from self-play.
+> **Branch `alphazero-stockfish-nnue` — What changed & why the previous model failed:**
+> See [docs/POSTMORTEM_AND_V2.md](docs/POSTMORTEM_AND_V2.md) for the complete root-cause analysis (frozen biases, iterative-deepening `alpha` lock bug, dead quiescence den-entry check, unnormalized MCTS priors/Dirichlet noise, position-leaked val split, and GPU kernel race) and the new end-to-end **Colab A100 40GB** notebook at [`colab/alphazero_stockfish_a100.ipynb`](colab/alphazero_stockfish_a100.ipynb).
+
+### Quick Start (Colab A100 40GB)
+
+1. Open `colab/alphazero_stockfish_a100.ipynb` on an **A100 GPU (40GB VRAM)** runtime.
+2. Run Cells 1–8 in order to train the MCTS + RL Teacher from scratch, generate Stockfish `.jbin` data, train & verify the Stockfish NNUE v4 Student, and benchmark it with paired openings against the handcrafted engine.
+
+Or via CLI:
+
+```bash
+make -C engine NATIVE=1 -j8
+# Phase 1: Train MCTS + RL Teacher (Policy + WDL Value SE-ResNet)
+python3 teacher/train_teacher.py --preset a100-strong --out runs/teacher
+# Phase 2: Generate quiet-flagged .jbin shards from trained Teacher
+python3 teacher/generate_student_data.py --teacher runs/teacher/best_teacher.pt \
+    --out data/student_shards/shard_00.jbin --games 8192 --sims 200
+# Phase 3: Train Stockfish NNUE v4 Student (SCReLU + PSQT + WDL power-2.5 loss)
+python3 train/train_student.py --data "data/student_shards/*.jbin" \
+    --out runs/student_v4 --ft-hidden 256 --h1 32 --h2 32 --epochs 50
+# Phase 4: Verify bit-exact parity & match vs handcrafted engine (paired openings)
+python3 scripts/verify_nnue.py --checkpoint runs/student_v4/best.pt --net runs/student_v4/best_student.nnue
+./engine/build/nnue_check runs/student_v4/best_student.nnue
+./engine/build/match --games 200 --threads 8 --time 0.5 --random-plies 6 \
+    --engine-a "ab:nnue=runs/student_v4/best_student.nnue" --engine-b ab
+```
+
+Everything is in this repository: the C++ engine, the batched RL MCTS teacher,
+the dataset formats, the Stockfish NNUE training code and the evaluation harness.
+There are no external dependencies for the engine itself and no external datasets —
+both Teacher and Student are trained entirely from self-play.
 
 ---
 
@@ -610,12 +639,13 @@ there.  Then:
 1. Runtime ▸ Change runtime type ▸ **A100 GPU**, then restart.
 2. Run the cells in order.  The one that needs you is the dataset upload: drop
    `jungle-dataset.tar.gz` (29 MB) into the runtime with the file pane.
-3. The last cell downloads `net.nnue` (about 300 KB).
+3. The download cell (section 11) hands back `net.nnue` (about 300 KB);
+   sections 12 and 13 are optional.
 
 The dataset is the only thing that crosses the network and it is uploaded
-once; training happens entirely on the GPU.  For this model size an A100
-trains in a few minutes, so the GPU time is spent on *many* short runs rather
-than one long one.
+once; training happens entirely on the GPU.  An epoch on this dataset is
+short on an A100, so the notebook's default eight-hour budget is split
+across several network shapes rather than spent on one long run.
 
 ```bash
 python3 scripts/make_colab_notebook.py     # regenerate the notebook
@@ -677,7 +707,7 @@ scripts/
   verify_rules.py     C++ vs. reference rule check
   verify_golden.py    C++ vs. recorded golden positions
   verify_nnue.py      torch vs. C++ parity check
-  verify_notebook.py  every cell of the Colab notebook parses
+  verify_notebook.py  every cell of the Colab notebooks parses
   analyze_data.py     dataset quality report
   package_data.py     pack the shards for a single upload
   eval_teacher_quality.py  how well the teacher's values predict the outcome
@@ -687,8 +717,10 @@ scripts/
   gpu_selfplay_loop.sh     the GPU generator, in the background
   verify_all.sh       everything the CI checks
   make_colab_notebook.py
+  make_colab_rl_notebook.py
 colab/
   train_colab.ipynb
+  rl_population.ipynb
 ```
 
 ---

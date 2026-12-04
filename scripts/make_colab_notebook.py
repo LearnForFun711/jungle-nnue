@@ -105,7 +105,7 @@ import os, glob, tarfile
 DATA_DIR = "data"
 os.makedirs(DATA_DIR, exist_ok=True)
 
-shards = sorted(glob.glob(os.path.join(DATA_DIR, "data.t*.bin")))
+shards = sorted(glob.glob(os.path.join(DATA_DIR, "**", "data.t*.bin"), recursive=True))
 archives = sorted(glob.glob(os.path.join(DATA_DIR, "*.tar.gz"))) + \\
            sorted(glob.glob(os.path.join(DATA_DIR, "*.tgz"))) + \\
            sorted(glob.glob("/content/*.tar.gz")) + \\
@@ -121,7 +121,7 @@ if not shards and archives:
                 tar.extractall(DATA_DIR, filter="data")
             except TypeError:
                 tar.extractall(DATA_DIR)
-    shards = sorted(glob.glob(os.path.join(DATA_DIR, "data.t*.bin")))
+    shards = sorted(glob.glob(os.path.join(DATA_DIR, "**", "data.t*.bin"), recursive=True))
 
 print("shards found:", len(shards))
 total = sum(os.path.getsize(s) for s in shards)
@@ -148,7 +148,7 @@ If you prefer not to use the file pane, the cell below opens a file chooser.
 # for name in uploaded:
 #     with tarfile.open(name) as tar:
 #         tar.extractall(DATA_DIR)
-# shards = sorted(glob.glob(os.path.join(DATA_DIR, "data.t*.bin")))
+# shards = sorted(glob.glob(os.path.join(DATA_DIR, "**", "data.t*.bin"), recursive=True))
 # print("shards:", len(shards))
 """),
     md("""
@@ -267,6 +267,12 @@ try:
 except Exception as exc:
     print("git sync failed:", exc)
 
+# The engine was built in cell 2, before the clone was made current.  If
+# the reset changed a source, rebuild it: the match at the end of the
+# notebook has to run the current code, not the code that was cloned.
+print(subprocess.run(["make", "-C", "engine", "NATIVE=1", "-j4"],
+                     capture_output=True, text=True).stdout[-800:])
+
 # --- get the GPU sources -----------------------------------------------------
 # nvcc has a rule the plain C++ compiler does not: a function called from
 # device code has to be a device function itself.  The move generator calls
@@ -275,6 +281,12 @@ except Exception as exc:
 # fetched from GitHub so that a clone made before the fix cannot be the one
 # that is built.
 GPU_DIR = os.path.abspath(os.path.join("engine", "gpu"))
+# The parity check and the auto-tuner in the next two cells live here.  They
+# are imported once, in this cell, because a later cell that only calls them
+# would otherwise fail with NameError as soon as the build succeeds.
+sys.path.insert(0, GPU_DIR)
+import gpu_selfplay  # noqa: E402
+
 RAW = "https://raw.githubusercontent.com/LearnForFun711/jungle-nnue/main/engine/gpu/"
 for name in ("jungle_gpu.h", "jungle_gpu.cuh", "jungle_mcts.cuh", "jungle_game.cuh",
              "jungle_gpu_common.cpp", "jungle_gpu_cuda.cu"):
@@ -565,7 +577,7 @@ BUDGET_MINUTES = int(os.environ.get("BUDGET_MINUTES", "480"))   # eight hours
 # The result weight is the third number.  The low end is deliberately not
 # below 0.50: a network trained mostly on the teacher's values converges to
 # the teacher, and a copy of the teacher is not stronger than the teacher.
-# The match in cell 8 is still the final arbiter.
+# The match before the download is still the final arbiter.
 CONFIGS        = os.environ.get("CONFIGS", "96:48:0.50,96:48:0.75,96:48:0.90,128:64:0.75,256:128:0.75")
 BATCH          = int(os.environ.get("BATCH", "8192"))
 LR             = float(os.environ.get("LR", "2e-3"))
@@ -643,7 +655,46 @@ except Exception:
     pass
 """),
     md("""
-## 8. Pick the strongest candidate -- by playing strength
+## 8. Export the candidates
+
+The exported file holds the int8 weights, the per-layer scales and biases,
+and the architecture metadata.  The C++ engine reads it directly.
+"""),
+    code("""
+import glob, os, shutil
+
+# Every candidate.  Two per configuration, because they answer different
+# questions:
+#
+#   <name>.nnue      -- the checkpoint with the lowest validation loss, i.e.
+#                       the best imitation of the training target.
+#   <name>-corr.nnue -- the checkpoint with the highest correlation with the
+#                       game outcome, i.e. the best *player*.
+#
+# Within one configuration the two are usually the same epoch.  Across
+# configurations, and even within one, they are not always: a network can
+# have a falling validation loss and a falling correlation at the same time,
+# and only the second one is playing strength.  The candidates that go into
+# the match below are the corr ones, because the match is what decides.
+os.makedirs("/content/candidates", exist_ok=True)
+for net in sorted(glob.glob("runs/budget/*/net-corr.nnue")):
+    name = os.path.basename(os.path.dirname(net))
+    shutil.copyfile(net, os.path.join("/content/candidates", name + ".nnue"))
+    print("candidate:", net)
+
+# The best-imitation checkpoints are kept as well, with a different name, so
+# that the two can be compared by playing strength if wanted.
+for net in sorted(glob.glob("runs/budget/*/net.nnue")):
+    name = os.path.basename(os.path.dirname(net))
+    shutil.copyfile(net, os.path.join("/content/candidates", name + "-imitation.nnue"))
+    print("candidate (by validation loss):", net)
+
+print()
+print("best net:", "/content/net.nnue",
+      "%.2f MB" % (os.path.getsize("/content/net.nnue") / 1e6) if os.path.exists("/content/net.nnue") else "MISSING")
+"""),
+    md("""
+## 9. Pick the strongest candidate -- by playing strength
 
 A lower validation loss does not mean a stronger engine.  A wider network
 evaluates more accurately but also more slowly, and at a fixed clock the
@@ -763,45 +814,6 @@ else:
     print("no candidates were measured")
 """),
     md("""
-## 9. Export
-
-The exported file holds the int8 weights, the per-layer scales and biases,
-and the architecture metadata.  The C++ engine reads it directly.
-"""),
-    code("""
-import glob, os, shutil
-
-# Every candidate.  Two per configuration, because they answer different
-# questions:
-#
-#   <name>.nnue      -- the checkpoint with the lowest validation loss, i.e.
-#                       the best imitation of the training target.
-#   <name>-corr.nnue -- the checkpoint with the highest correlation with the
-#                       game outcome, i.e. the best *player*.
-#
-# Within one configuration the two are usually the same epoch.  Across
-# configurations, and even within one, they are not always: a network can
-# have a falling validation loss and a falling correlation at the same time,
-# and only the second one is playing strength.  The candidates that go into
-# the match below are the corr ones, because the match is what decides.
-os.makedirs("/content/candidates", exist_ok=True)
-for net in sorted(glob.glob("runs/budget/*/net-corr.nnue")):
-    name = os.path.basename(os.path.dirname(net))
-    shutil.copyfile(net, os.path.join("/content/candidates", name + ".nnue"))
-    print("candidate:", net)
-
-# The best-imitation checkpoints are kept as well, with a different name, so
-# that the two can be compared by playing strength if wanted.
-for net in sorted(glob.glob("runs/budget/*/net.nnue")):
-    name = os.path.basename(os.path.dirname(net))
-    shutil.copyfile(net, os.path.join("/content/candidates", name + "-imitation.nnue"))
-    print("candidate (by validation loss):", net)
-
-print()
-print("best net:", "/content/net.nnue",
-      "%.2f MB" % (os.path.getsize("/content/net.nnue") / 1e6) if os.path.exists("/content/net.nnue") else "MISSING")
-"""),
-    md("""
 ## 10. Verify
 
 This proves that the PyTorch forward pass and the C++ inference produce
@@ -810,10 +822,12 @@ It should print `PASS`.
 """),
     code("""
 import glob, os
-for ck in sorted(glob.glob("runs/budget/*/best.pt")):
+for ck in sorted(glob.glob("runs/budget/*/best*.pt")):
     print("==", ck)
+    # verify_nnue exports this checkpoint to build/verify.nnue and compares
+    # it with the C++ inference; nnue_check then checks the same binary.
     os.system(f"python3 scripts/verify_nnue.py --checkpoint {ck} --net build/verify.nnue --positions 200")
-    os.system(f"./engine/build/nnue_check /content/net.nnue 5 60")
+    os.system(f"./engine/build/nnue_check build/verify.nnue 5 60")
 """),
     md("""
 ## 11. Download the network
@@ -854,26 +868,41 @@ with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
 files.download(zip_path)
 """),
     md("""
-## 12. (Optional) Take the data with you, and start the next round
+## 12. (Optional) Take the data with you
 
-The shards the background generator produced are worth keeping: they are
-teacher data for the *next* iteration.  The cell below packs them and stops
-the generator.
+The shards the background generators produced are worth keeping: they are
+teacher data for the *next* iteration.  The cell below stops every generator
+and packs the shards from all the rounds.
 """),
     code("""
 import glob, os, subprocess, tarfile
-subprocess.run(["pkill", "-f", "selfplay_loop.sh"])
 
-shards = sorted(glob.glob("data/more/data.t*.bin"))
+# Stop every generator the notebook may have started, not just the first
+# one: the CPU generator, the expert-iteration generator and the GPU one.
+for pattern in ("selfplay_loop.sh", "expert_iteration.sh",
+                "gpu_selfplay_loop.sh", "engine/gpu/gpu_selfplay.py",
+                "engine/build/selfplay"):
+    subprocess.run(["pkill", "-f", pattern])
+
+# Every dataset the background generators wrote, not just the first round:
+# data/more (handcrafted teacher), data/round1 (network teacher, CPU) and
+# data/gpu (network teacher, GPU).  The uploaded shards are already on your
+# machine, so they are not packed again.
+patterns = ("data/more/data.t*.bin", "data/round1/data.t*.bin",
+            "data/gpu/data.t*.bin")
+shards = sorted({s for pattern in patterns for s in glob.glob(pattern)})
 print("new shards:", len(shards),
       "%.1f MB" % (sum(os.path.getsize(s) for s in shards) / 1e6))
 if shards:
-    with tarfile.open("/content/jungle-dataset-round2.tar.gz", "w:gz") as tar:
+    archive = "/content/jungle-dataset-extra.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        # Keep the round directory in the archive name: every round writes
+        # data.t0.bin, and flattening them would lose all but one.
         for s in shards:
-            tar.add(s, arcname=os.path.basename(s))
-    print("packed /content/jungle-dataset-round2.tar.gz")
+            tar.add(s, arcname=os.path.relpath(s, "data"))
+    print("packed", archive)
     from google.colab import files
-    files.download("/content/jungle-dataset-round2.tar.gz")
+    files.download(archive)
 """),
     md("""
 ## 13. (Optional) Start the expert-iteration round

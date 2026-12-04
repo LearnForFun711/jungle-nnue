@@ -386,9 +386,78 @@ inline bool move_is_legal(const Position& pos, Move m, int color) {
         for (const auto& j : terrain().jumps[from])
             if (j.to == to) return jump_is_legal(pos, j, p, color);
     }
-    if (dr + dc < 0) return false;
     if (std::abs(dr) + std::abs(dc) != 1) return false;
     return step_is_legal(pos, from, to, p, color);
+}
+
+// ---------------------------------------------------------------------------
+// Canonical 252-action encoding for Policy+Value RL Teacher
+//
+// Every legal move in Jungle Chess -- including Tiger/Lion river jumps -- is
+// uniquely determined by (from_square, direction) with direction in
+// {UP=0, DOWN=1, LEFT=2, RIGHT=3}: a Tiger/Lion cannot enter the river, so
+// moving towards an adjacent river square unambiguously denotes the river jump
+// in that direction, while moving towards land denotes a 1-square step.
+//
+// In canonical side-to-move orientation (Black flipped vertically so own den
+// is always at (8,3) and enemy den at (0,3)):
+//     action = canonical_dir * NUM_SQ + canonical_from_sq   in [0, 251]
+// which matches a (4, 9, 7) spatial policy head flattened directly.
+// ---------------------------------------------------------------------------
+
+constexpr int NUM_ACTIONS = NUM_SQ * 4;  // 252
+
+inline int canonical_sq(int sq, int stm) {
+    if (stm == RED) return sq;
+    const int r = sq_row(sq), c = sq_col(sq);
+    return (HEIGHT - 1 - r) * WIDTH + c;
+}
+
+inline int move_to_action(Move m, int stm) {
+    const int dr = sq_row(m.to) - sq_row(m.from);
+    const int dc = sq_col(m.to) - sq_col(m.from);
+    int dir = 0;
+    if (dr < 0)      dir = 0;  // UP
+    else if (dr > 0) dir = 1;  // DOWN
+    else if (dc < 0) dir = 2;  // LEFT
+    else             dir = 3;  // RIGHT
+
+    const int csq  = canonical_sq(m.from, stm);
+    const int cdir = (stm == RED) ? dir : (dir < 2 ? (dir ^ 1) : dir);
+    return cdir * NUM_SQ + csq;
+}
+
+inline Move action_to_move(const Position& pos, int action) {
+    if (action < 0 || action >= NUM_ACTIONS) return Move{0xFFFF, 0xFFFF};
+    const int cdir = action / NUM_SQ;
+    const int csq  = action % NUM_SQ;
+    const int dir  = (pos.stm == RED) ? cdir : (cdir < 2 ? (cdir ^ 1) : cdir);
+    const int from = canonical_sq(csq, pos.stm);  // involution
+
+    const int p = pos.board[from];
+    if (!p || piece_color(p) != pos.stm) return Move{0xFFFF, 0xFFFF};
+
+    const Terrain& T = terrain();
+    const int nb = T.neighbor[from][dir];
+    if (nb < 0) return Move{0xFFFF, 0xFFFF};
+
+    const int type = piece_type(p);
+    if (T.river[nb] && (type == TIGER || type == LION)) {
+        for (const auto& j : T.jumps[from]) {
+            const int jdr = sq_row(j.to) - sq_row(from);
+            const int jdc = sq_col(j.to) - sq_col(from);
+            int jdir = (jdr < 0) ? 0 : (jdr > 0 ? 1 : (jdc < 0 ? 2 : 3));
+            if (jdir == dir) {
+                return jump_is_legal(pos, j, p, pos.stm)
+                           ? Move{uint16_t(from), uint16_t(j.to)}
+                           : Move{0xFFFF, 0xFFFF};
+            }
+        }
+        return Move{0xFFFF, 0xFFFF};
+    }
+    return step_is_legal(pos, from, nb, p, pos.stm)
+               ? Move{uint16_t(from), uint16_t(nb)}
+               : Move{0xFFFF, 0xFFFF};
 }
 
 inline int generate_moves(const Position& pos, Move* out) {

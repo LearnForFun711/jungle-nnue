@@ -63,7 +63,7 @@ constexpr int MAX_CHILDREN = 128;
 struct GameMem {
     GpuNode  nodes[MAX_NODES];
     uint8_t  records[256][68];
-    uint32_t history[300];
+    uint64_t history[300];
     int      record_count = 0;
     int      history_count = 0;
 };
