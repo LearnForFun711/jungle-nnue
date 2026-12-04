@@ -146,7 +146,7 @@ def split_by_games(game_ids: np.ndarray, val_fraction: float = 0.05, seed: int =
         return perm[n_val:], perm[:n_val]
     rng = np.random.default_rng(seed)
     perm_g = rng.permutation(unique_g)
-    n_val_g = max(1, int(round(len(unique_g) * val_fraction)))
+    n_val_g = min(len(unique_g) - 1, max(1, int(round(len(unique_g) * val_fraction))))
     val_mask = np.isin(game_ids, perm_g[:n_val_g])
     val_idx = np.flatnonzero(val_mask)
     tr_idx = np.flatnonzero(~val_mask)

@@ -176,7 +176,8 @@ import matplotlib.pyplot as plt
 from IPython.display import Image, display
 
 hist_path = os.path.join(TEACHER_DIR, "teacher_history.json")
-hist = json.load(open(hist_path))["history"]
+with open(hist_path) as f:
+    hist = json.load(f)["history"]
 iters = [h["iteration"] for h in hist]
 
 fig, axes = plt.subplots(1, 3, figsize=(15, 4))
@@ -225,9 +226,12 @@ DISTILL_SIMS    = int(os.environ.get("DISTILL_SIMS", "200"))
 os.makedirs(SHARD_DIR, exist_ok=True)
 for s in range(NUM_SHARDS):
     shard_path = os.path.join(SHARD_DIR, f"shard_{s:02d}.jbin")
-    if os.path.exists(shard_path) and os.path.getsize(shard_path) > 0:
-        print(f"shard {s:02d} already exists ({os.path.getsize(shard_path)/1e6:.1f} MB), skipping")
-        continue
+    if os.path.exists(shard_path):
+        sz = os.path.getsize(shard_path)
+        if sz > 0 and sz % 72 == 0:
+            print(f"shard {s:02d} already exists ({sz/1e6:.1f} MB, {sz//72:,} pos), skipping")
+            continue
+        print(f"WARNING: shard {s:02d} is empty or truncated ({sz} bytes); regenerating", flush=True)
     print(f"\\n=== Generating student shard {s+1}/{NUM_SHARDS} ({GAMES_PER_SHARD} games @ {DISTILL_SIMS} sims) ===", flush=True)
     cmd = [
         sys.executable, "-u", "teacher/generate_student_data.py",
@@ -277,14 +281,25 @@ STUDENT_EPOCHS = int(os.environ.get("STUDENT_EPOCHS", "50"))
 FORCE_RETRAIN  = os.environ.get("FORCE_RETRAIN_STUDENTS", "0") == "1"
 SHARD_GLOB = os.path.join(SHARD_DIR, "*.jbin")
 
+def _is_student_complete(out_dir, target_epochs):
+    req = ("best_student.nnue", "best.pt", "last.pt", "history.json")
+    if not all(os.path.exists(os.path.join(out_dir, fn)) for fn in req):
+        return False
+    try:
+        with open(os.path.join(out_dir, "history.json")) as f:
+            h = json.load(f)
+    except Exception:
+        return False
+    if "completed" in h:
+        return bool(h["completed"])
+    return len(h.get("curve", [])) >= target_epochs
+
 candidates = []
 for ft, h1, h2, rw in STUDENT_CONFIGS:
     name = f"sf_v4_{ft}_{h1}_{h2}_rw{int(rw*100)}"
     out_dir = os.path.join(STUDENT_DIR, name)
-    if (not FORCE_RETRAIN
-            and os.path.exists(os.path.join(out_dir, "best_student.nnue"))
-            and os.path.exists(os.path.join(out_dir, "history.json"))):
-        print(f"=== Skipping {name} (already trained; set FORCE_RETRAIN_STUDENTS=1 to retrain) ===")
+    if not FORCE_RETRAIN and _is_student_complete(out_dir, STUDENT_EPOCHS):
+        print(f"=== Skipping {name} (already completed; set FORCE_RETRAIN_STUDENTS=1 to retrain) ===")
         candidates.append((name, out_dir))
         continue
     print(f"\\n=== Training Stockfish NNUE v4 candidate: {name} ===", flush=True)
@@ -314,7 +329,8 @@ for ft, h1, h2, rw in STUDENT_CONFIGS:
 # Plot student learning curves
 fig, axes = plt.subplots(1, 2, figsize=(12, 4))
 for name, out_dir in candidates:
-    h = json.load(open(os.path.join(out_dir, "history.json")))["curve"]
+    with open(os.path.join(out_dir, "history.json")) as f:
+        h = json.load(f)["curve"]
     ep = [r["epoch"] for r in h]
     axes[0].plot(ep, [r["val_loss"] for r in h], label=name)
     axes[1].plot(ep, [r["val_corr_outcome"] for r in h], label=name)
@@ -376,7 +392,8 @@ results = []
 for name, ckpt, net in entries:
     print(f"\\n=== Verifying {name} ===")
     subprocess.run([sys.executable, "scripts/verify_nnue.py",
-                    "--checkpoint", ckpt, "--net", net, "--positions", "200"], check=True)
+                    "--checkpoint", ckpt, "--net", net,
+                    "--verify-existing", "--positions", "200"], check=True)
     subprocess.run(["./engine/build/nnue_check", net, "20", "80"], check=True)
 
     print(f"Playing {SCREEN_GAMES} paired games vs handcrafted AB @ {SCREEN_TIME}s/move...", flush=True)
@@ -411,13 +428,37 @@ print(f"\\nFINAL RESULT vs HANDCRAFTED: score {final_d['score_a']:.3f}  "
       f"95% CI [{ci[0]:.3f}, {ci[1]:.3f}]  Elo {final_d['elo_a']:+.1f}")
 
 BEST_OUT = os.path.join(WORK_DIR, "net_student_best.nnue")
-shutil.copyfile(best_net, BEST_OUT + ".tmp")
-os.replace(BEST_OUT + ".tmp", BEST_OUT)
+best_tmp = BEST_OUT + ".tmp"
+try:
+    with open(best_net, "rb") as src, open(best_tmp, "wb") as dst:
+        shutil.copyfileobj(src, dst)
+        dst.flush()
+        os.fsync(dst.fileno())
+    os.replace(best_tmp, BEST_OUT)
+except BaseException:
+    if os.path.exists(best_tmp):
+        try:
+            os.remove(best_tmp)
+        except OSError:
+            pass
+    raise
+
 final_json = os.path.join(WORK_DIR, "final_match.json")
-with open(final_json + ".tmp", "w") as f:
-    json.dump({"winner": best_name, "winner_net": best_net,
-               "screening": [r[4] for r in results], "final": final_d}, f, indent=2)
-os.replace(final_json + ".tmp", final_json)
+json_tmp = final_json + ".tmp"
+try:
+    with open(json_tmp, "w") as f:
+        json.dump({"winner": best_name, "winner_net": best_net,
+                   "screening": [r[4] for r in results], "final": final_d}, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(json_tmp, final_json)
+except BaseException:
+    if os.path.exists(json_tmp):
+        try:
+            os.remove(json_tmp)
+        except OSError:
+            pass
+    raise
 print("Saved best student network to:", BEST_OUT)
 """),
     md("## 8. Download Trained Student NNUE, Teacher Checkpoint & Curves"),

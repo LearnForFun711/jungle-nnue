@@ -137,7 +137,7 @@ class JungleTeacherNet(nn.Module):
                         use_amp: bool = False):
         """Run inference and return (policy_probs [B,252], wdl_probs [B,3]) fp32."""
         dev_type = obs.device.type
-        amp_enabled = use_amp and (dev_type == "cuda")
+        amp_enabled = use_amp and (dev_type == "cuda") and torch.cuda.is_bf16_supported()
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
             pol_logits, wdl_logits, _ = self.forward(obs)
         pol_logits = pol_logits.float()

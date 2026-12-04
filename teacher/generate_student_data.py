@@ -107,8 +107,12 @@ def main():
     ap.add_argument("--seed", type=int, default=424242)
     args = ap.parse_args()
 
+    if args.games <= 0:
+        print("ERROR: --games must be > 0", file=sys.stderr)
+        return 2
+
     device = get_device()
-    use_amp = device.type == "cuda"
+    use_amp = (device.type == "cuda") and torch.cuda.is_bf16_supported()
     model, ck = load_teacher_checkpoint(args.teacher, device=device)
     print(f"loaded teacher {args.teacher} (iter {ck.get('iteration', '?')}) on {device}", flush=True)
 
@@ -160,6 +164,8 @@ def main():
                 model, cfg, device, use_amp=use_amp,
                 collect_samples=True, on_samples=on_chunk,
             )
+            if total_written == 0:
+                raise RuntimeError("no positions generated; refusing to write empty .jbin shard")
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, args.out)

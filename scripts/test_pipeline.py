@@ -45,6 +45,8 @@ from teacher.replay_buffer import TeacherReplayBuffer  # noqa: E402
 from teacher.train_teacher import (  # noqa: E402
     compute_iter_lr,
     compute_iter_train_steps,
+    save_checkpoint,
+    select_val_indices,
     train_iteration,
 )
 from dataset import load_student_shards, split_by_games  # noqa: E402
@@ -54,6 +56,7 @@ from model_v4 import (  # noqa: E402
     flip_boards_horizontal,
     load_nnue_v4,
 )
+from train_student import save_student_ckpt  # noqa: E402
 
 
 def test_action_bijection():
@@ -217,6 +220,10 @@ def test_teacher_rl_smoke():
         assert all("train_steps" in rec for rec in hist_data["history"])
         bck = torch.load(best_p, map_location="cpu", weights_only=False)
         assert int(bck["iteration"]) >= 1, f"best_teacher.pt stayed at iter {bck['iteration']}!"
+        assert len(bck["history"]) >= int(bck["iteration"]), (
+            f"best_teacher.pt history missing promoting iter: {len(bck['history'])} vs iter {bck['iteration']}"
+        )
+        assert bck["history"][-1]["iteration"] == int(bck["iteration"])
 
         # Test resume from checkpoint (must restore optimizer state and run arena at final iter 3)!
         cmd_res = [
@@ -275,12 +282,26 @@ def test_distill_data_and_student_training():
         assert not os.path.exists(fail_out), "interrupted shard left a partial .jbin file!"
         assert not os.path.exists(fail_out + ".tmp"), "interrupted shard leaked .tmp file!"
 
-        # 3. Verify game-level split has ZERO game-ID overlap.
+        # 2c. --games 0 must fail cleanly without creating a 0-byte .jbin file.
+        zero_out = os.path.join(tmp, "zero.jbin")
+        proc_zero = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "teacher", "generate_student_data.py"),
+             "--teacher", t_ckpt, "--out", zero_out, "--games", "0", "--sims", "4"],
+            capture_output=True, text=True, cwd=ROOT,
+        )
+        assert proc_zero.returncode != 0
+        assert not os.path.exists(zero_out) and not os.path.exists(zero_out + ".tmp")
+
+        # 3. Verify game-level split has ZERO game-ID overlap (including 2-game high val_fraction).
         ds = load_student_shards(jbin_path, skip_tactical=True, skip_random=True)
         tr_idx, va_idx = split_by_games(ds["game_ids"], val_fraction=0.25, seed=1)
         tr_games = set(ds["game_ids"][tr_idx].tolist())
         va_games = set(ds["game_ids"][va_idx].tolist())
         assert len(tr_games.intersection(va_games)) == 0, "GAME LEAKAGE detected in train/val split!"
+        two_g = np.array([0, 0, 0, 1, 1, 1], dtype=np.int64)
+        tr2, va2 = split_by_games(two_g, val_fraction=0.9, seed=0)
+        assert len(tr2) > 0 and len(va2) > 0
+        assert len(set(two_g[tr2]).intersection(set(two_g[va2]))) == 0
 
         # 4. Train Stockfish NNUE v4 Student & verify ALL parameters (incl. biases & PSQT!) move!
         run_dir = os.path.join(tmp, "student_run")
@@ -312,17 +333,43 @@ def test_distill_data_and_student_training():
 
         # 5. Verify bit-exact PyTorch <-> C++ forward pass parity!
         print("[6/10] Testing Stockfish NNUE v4 bit-exact PyTorch <-> C++ parity & roundtrip...")
-        verify_net = os.path.join(tmp, "verify_v4.nnue")
+        # Test both relative-filename export AND --verify-existing on the exported best_student.nnue.
+        proc3_rel = subprocess.run(
+            [
+                sys.executable, os.path.join(ROOT, "scripts", "verify_nnue.py"),
+                "--checkpoint", best_pt, "--net", "rel_verify_v4.nnue", "--positions", "40",
+            ],
+            capture_output=True, text=True, cwd=tmp,
+        )
+        assert proc3_rel.returncode == 0, f"verify_nnue relative --net failed:\n{proc3_rel.stderr}"
+
         proc3 = subprocess.run(
             [
                 sys.executable, os.path.join(ROOT, "scripts", "verify_nnue.py"),
-                "--checkpoint", best_pt, "--net", verify_net, "--positions", "200",
+                "--checkpoint", best_pt, "--net", best_nnue,
+                "--verify-existing", "--positions", "200",
             ],
             capture_output=True, text=True, cwd=ROOT,
         )
-        assert proc3.returncode == 0, f"verify_nnue v4 failed:\n{proc3.stdout}\n{proc3.stderr}"
+        assert proc3.returncode == 0, f"verify_nnue --verify-existing failed:\n{proc3.stdout}\n{proc3.stderr}"
 
-        # Also test load_nnue_v4 AND generic load_nnue() dispatch roundtrip.
+        # Corrupted .nnue MUST fail under --verify-existing and MUST NOT be overwritten!
+        corrupt_net = os.path.join(tmp, "corrupt_v4.nnue")
+        with open(corrupt_net, "wb") as f:
+            f.write(b"CORRUPT")
+        proc3_bad = subprocess.run(
+            [
+                sys.executable, os.path.join(ROOT, "scripts", "verify_nnue.py"),
+                "--checkpoint", best_pt, "--net", corrupt_net,
+                "--verify-existing", "--positions", "10",
+            ],
+            capture_output=True, text=True, cwd=ROOT,
+        )
+        assert proc3_bad.returncode != 0, "verify_nnue --verify-existing accepted a corrupt .nnue!"
+        with open(corrupt_net, "rb") as f:
+            assert f.read() == b"CORRUPT", "verify_nnue --verify-existing overwrote the file!"
+
+        # Also test load_nnue_v4, generic load_nnue(), and forward_quantized device preservation.
         reloaded = load_nnue_v4(best_nnue)
         reloaded_generic = load_nnue(best_nnue)
         b_test = torch.from_numpy(ds["board"][:32]).long()
@@ -330,9 +377,16 @@ def test_distill_data_and_student_training():
         orig = StockfishJungleNNUE(64, 16, 16)
         orig.load_state_dict(ck["model"])
         orig.eval()
-        diff_rt = float((orig.forward_quantized(b_test, s_test) - reloaded.forward_quantized(b_test, s_test)).abs().max())
-        diff_gen = float((orig.forward_quantized(b_test, s_test) - reloaded_generic.forward_quantized(b_test, s_test)).abs().max())
+        q_cpu = orig.forward_quantized(b_test, s_test)
+        diff_rt = float((q_cpu - reloaded.forward_quantized(b_test, s_test)).abs().max())
+        diff_gen = float((q_cpu - reloaded_generic.forward_quantized(b_test, s_test)).abs().max())
         assert diff_rt < 1e-4 and diff_gen < 1e-4, f"v4 roundtrip mismatch: {diff_rt}, {diff_gen}"
+        if torch.backends.mps.is_available():
+            orig_mps = StockfishJungleNNUE(64, 16, 16).to("mps")
+            orig_mps.load_state_dict(ck["model"])
+            q_mps = orig_mps.forward_quantized(b_test.to("mps"), s_test.to("mps"))
+            assert q_mps.device.type == "mps"
+            assert float((q_cpu - q_mps.cpu()).abs().max()) == 0.0
         print(f"      PASS ({proc3.stdout.strip().splitlines()[-1]}; roundtrip max diff {diff_rt:.6f})")
 
         # 6. Verify C++ incremental accumulators (including PSQT!) match full refresh!
@@ -393,7 +447,11 @@ def test_distill_data_and_student_training():
             assert not os.path.exists(fp + ".tmp"), f"tiny budget leaked {fname}.tmp"
         with open(os.path.join(tiny_dir, "history.json")) as f:
             tiny_hist = json.load(f)
+        assert tiny_hist.get("completed") is True
         assert len(tiny_hist["curve"]) >= 1
+        assert tiny_hist["curve"][0]["epoch"] == 0, f"0-step budget recorded epoch {tiny_hist['curve'][0]['epoch']}"
+        tiny_ck = torch.load(os.path.join(tiny_dir, "best.pt"), map_location="cpu", weights_only=False)
+        assert tiny_ck["epoch"] == 0
         print("      PASS (nnue_check, game_check, match --nnue, and edge budgets all passed for NNUE v4)")
 
 
@@ -438,6 +496,38 @@ def test_replay_buffer_wraparound():
         assert buf2.load(p) and buf2.size == 10
         tr, va = buf2.split_train_val_indices(val_frac=0.5, seed=0)
         assert len(set(buf2.game_ids[tr]).intersection(set(buf2.game_ids[va]))) == 0
+
+        # Verify atomic save cleanup leaves zero orphaned .tmp files on failure.
+        orig_savez = np.savez
+        orig_tsave = torch.save
+        fail_buf = os.path.join(tmp, "fail_buf.npz")
+        fail_tck = os.path.join(tmp, "fail_teacher.pt")
+        fail_sck = os.path.join(tmp, "fail_student.pt")
+        try:
+            def _boom(*_a, **_kw):
+                raise RuntimeError("simulated disk error")
+            np.savez = _boom
+            try:
+                buf_w.save(fail_buf)
+                assert False, "expected RuntimeError"
+            except RuntimeError:
+                pass
+            assert not os.path.exists(fail_buf) and not os.path.exists(fail_buf + ".tmp")
+
+            torch.save = _boom
+            for fn, target in (
+                (lambda: save_checkpoint(fail_tck, build_teacher("tiny"), None, 1, 0.0, []), fail_tck),
+                (lambda: save_student_ckpt(fail_sck, StockfishJungleNNUE(32, 16, 16), 1, 0.1, 0.1), fail_sck),
+            ):
+                try:
+                    fn()
+                    assert False, "expected RuntimeError"
+                except RuntimeError:
+                    pass
+                assert not os.path.exists(target) and not os.path.exists(target + ".tmp")
+        finally:
+            np.savez = orig_savez
+            torch.save = orig_tsave
 
         # Also test that fixed legacy train/train.py ACTUALLY trains biases!
         shard_prefix = os.path.join(tmp, "leg")
@@ -532,7 +622,14 @@ def test_teacher_schedule_and_val_weighting():
         mcts_wdl_weight=0.2, device=torch.device("cpu"), use_amp=False, seed=1, val_seed=42,
     )
     assert m_zero["val_pol_loss"] == 0.0
-    print("      PASS (step cap, warmup/cosine LR, and weighted val_pol_loss verified)")
+
+    # Large validation set subsampling spans both earliest and newest games.
+    big_va = np.arange(0, 60_000, dtype=np.int64) * 20
+    sub_va = select_val_indices(big_va, max_samples=16384)
+    assert len(sub_va) == 16384
+    assert sub_va[0] == big_va[0] and sub_va[-1] == big_va[-1]
+    assert len(np.unique(sub_va)) == 16384
+    print("      PASS (step cap, warmup/cosine LR, weighted val_pol_loss, and full-window val subsampling verified)")
 
 
 def test_web_integration_model7():

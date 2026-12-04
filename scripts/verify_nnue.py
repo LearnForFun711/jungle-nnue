@@ -70,11 +70,18 @@ def main():
     ap.add_argument("--checkpoint", required=True)
     ap.add_argument("--positions", type=int, default=200)
     ap.add_argument("--net", default="")
+    ap.add_argument("--verify-existing", action="store_true",
+                    help="verify an already-exported --net file without overwriting it")
     ap.add_argument("--binary", default=os.path.join(ENGINE_BUILD, "eval_nnue"))
     args = ap.parse_args()
 
     net_path = args.net or os.path.join(ROOT, "build", "verify.nnue")
-    os.makedirs(os.path.dirname(net_path), exist_ok=True)
+    if args.verify_existing:
+        if not os.path.isfile(net_path):
+            print(f"FAIL: --verify-existing requested but {net_path} does not exist")
+            return 1
+    else:
+        os.makedirs(os.path.dirname(os.path.abspath(net_path)), exist_ok=True)
 
     ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     is_v4 = ckpt.get("version") == 4
@@ -90,14 +97,20 @@ def main():
         )
         model.load_state_dict(ckpt["model"])
         model.eval()
-        info = model.export_v4(net_path)
-        print(f"exported v4 {net_path} ({info['bytes']/1024:.1f} KiB)")
+        if args.verify_existing:
+            print(f"verifying existing v4 {net_path} ({os.path.getsize(net_path)/1024:.1f} KiB)")
+        else:
+            info = model.export_v4(net_path)
+            print(f"exported v4 {net_path} ({info['bytes']/1024:.1f} KiB)")
     else:
         model = JungleNNUE(ckpt.get("ft_hidden", 512), ckpt.get("hidden", 256))
         model.load_state_dict(ckpt["model"])
         model.eval()
-        info = export(model, net_path)
-        print(f"exported v3 {net_path} ({info['bytes']/1024:.1f} KiB)")
+        if args.verify_existing:
+            print(f"verifying existing v3 {net_path} ({os.path.getsize(net_path)/1024:.1f} KiB)")
+        else:
+            info = export(model, net_path)
+            print(f"exported v3 {net_path} ({info['bytes']/1024:.1f} KiB)")
 
     fens = random_positions(args.positions)
     board = np.zeros((len(fens), 63), dtype=np.int64)

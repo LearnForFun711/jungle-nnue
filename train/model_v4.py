@@ -123,10 +123,11 @@ class StockfishJungleNNUE(nn.Module):
         x2 = screlu(self.h2(x1))
         pos_cp = self.out(x2).squeeze(-1) * self.eval_scale
 
-        psqt_red = feat_red @ self.psqt
-        psqt_black = feat_black @ self.psqt
-        psqt_cp = torch.where(stm == 0, psqt_red - psqt_black, psqt_black - psqt_red)
-        return pos_cp + psqt_cp
+        with torch.amp.autocast("cuda", enabled=False):
+            psqt_red = feat_red.float() @ self.psqt.float()
+            psqt_black = feat_black.float() @ self.psqt.float()
+            psqt_cp = torch.where(stm == 0, psqt_red - psqt_black, psqt_black - psqt_red)
+        return pos_cp.float() + psqt_cp
 
     def forward(self, board: torch.Tensor, stm: torch.Tensor) -> torch.Tensor:
         fr, fb = make_features(board, stm)
@@ -153,14 +154,22 @@ class StockfishJungleNNUE(nn.Module):
 
     @torch.no_grad()
     def forward_quantized(self, board: torch.Tensor, stm: torch.Tensor) -> torch.Tensor:
-        """Exact integer simulation of C++ `nnue_forward_v4` (bit-identical!)."""
+        """Exact integer simulation of C++ `nnue_forward_v4` (bit-identical!).
+
+        Runs the exact int32 matmuls on CPU so CUDA devices (which do not
+        implement `mm_cuda`/`mv_cuda` for `int32` and may have TF32 enabled)
+        never fail or lose bit-exact parity, then moves the result back to
+        `board.device`.
+        """
         dev = board.device
-        fr, fb = make_features(board, stm)
+        b_cpu = board.detach().to("cpu")
+        s_cpu = stm.detach().to("cpu")
+        fr, fb = make_features(b_cpu, s_cpu)
         fr_i = fr.to(torch.int32)
         fb_i = fb.to(torch.int32)
 
         ft_w_q, ft_b_q, psqt_q, h1_w_q, h1_b_q, h2_w_q, h2_b_q, out_w_q, out_b_q = (
-            t.to(dev) for t in self.quantised_tensors()
+            t.detach().to("cpu") for t in self.quantised_tensors()
         )
         qa = self.qa
         qb = self.qb
@@ -175,7 +184,7 @@ class StockfishJungleNNUE(nn.Module):
         acc_red = (fr_i @ ft_w_q.to(torch.int32)) + ft_b_q.to(torch.int32)
         acc_black = (fb_i @ ft_w_q.to(torch.int32)) + ft_b_q.to(torch.int32)
 
-        stm_red = (stm == 0).unsqueeze(1)
+        stm_red = (s_cpu == 0).unsqueeze(1)
         acc_us = torch.where(stm_red, acc_red, acc_black)
         acc_them = torch.where(stm_red, acc_black, acc_red)
 
@@ -190,9 +199,9 @@ class StockfishJungleNNUE(nn.Module):
 
         psqt_r = fr_i @ psqt_q.to(torch.int32)
         psqt_b = fb_i @ psqt_q.to(torch.int32)
-        psqt_diff = torch.where(stm == 0, psqt_r - psqt_b, psqt_b - psqt_r)
+        psqt_diff = torch.where(s_cpu == 0, psqt_r - psqt_b, psqt_b - psqt_r)
         psqt_cp = psqt_diff.to(torch.float32) / 16.0
-        return pos_cp + psqt_cp
+        return (pos_cp + psqt_cp).to(dev)
 
     def export_v4(self, path: str) -> dict:
         """Write binary JNNUE v4 file read directly by C++ `engine/src/nnue.hpp`."""

@@ -242,7 +242,7 @@ def build_batch_tensors(buf: TeacherReplayBuffer, idx: np.ndarray,
 def compute_teacher_losses(model: JungleTeacherNet, obs, mask, pol_target,
                            wdl_target, aux_target, pol_weight,
                            use_amp: bool):
-    amp_enabled = use_amp and (obs.device.type == "cuda")
+    amp_enabled = use_amp and (obs.device.type == "cuda") and torch.cuda.is_bf16_supported()
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
         pol_logits, wdl_logits, aux_pred = model(obs)
 
@@ -266,6 +266,17 @@ def compute_teacher_losses(model: JungleTeacherNet, obs, mask, pol_target,
 
     total = pol_loss + 1.5 * wdl_loss + 0.25 * aux_loss
     return total, pol_loss, wdl_loss, aux_loss, wdl_logits
+
+
+def select_val_indices(va_idx: np.ndarray, max_samples: int = 16384) -> np.ndarray:
+    """Deterministically cap validation positions across the full sliding window.
+
+    When validation grows past `max_samples`, takes evenly-spaced positions from
+    earliest to newest instead of truncating to the oldest buffer prefix.
+    """
+    if len(va_idx) <= max_samples:
+        return va_idx
+    return va_idx[np.linspace(0, len(va_idx) - 1, max_samples, dtype=np.int64)]
 
 
 def train_iteration(model: JungleTeacherNet, opt, buf: TeacherReplayBuffer,
@@ -300,15 +311,18 @@ def train_iteration(model: JungleTeacherNet, opt, buf: TeacherReplayBuffer,
         tr_wdl += float(wdl_l.item())
         tr_aux += float(aux_l.item())
 
-    # Game-level validation (no leakage).
+    # Game-level validation (no leakage). When validation grows past 16,384
+    # positions, take a deterministic evenly-spaced subsample across the full
+    # sliding window so recent games are always represented alongside older ones.
+    eval_va_idx = select_val_indices(va_idx, max_samples=16384)
     model.eval()
     va_pol_sum = va_pol_weight = 0.0
     va_wdl_sum = va_aux_sum = 0.0
     va_samples = 0
     val_preds, val_res = [], []
     with torch.no_grad():
-        for i in range(0, min(len(va_idx), 16384), batch_size):
-            sub = va_idx[i:i + batch_size]
+        for i in range(0, len(eval_va_idx), batch_size):
+            sub = eval_va_idx[i:i + batch_size]
             if len(sub) == 0:
                 continue
             obs, mask, pol_t, wdl_t, aux_t, pol_w = build_batch_tensors(
@@ -354,18 +368,27 @@ def save_checkpoint(path: str, model: JungleTeacherNet, opt, iteration: int,
                     best_elo: float, history: list):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp_path = path + ".tmp"
-    torch.save(
-        {
-            "model": model.state_dict(),
-            "optimizer": opt.state_dict() if opt is not None else None,
-            "config": model.config_dict(),
-            "iteration": iteration,
-            "best_elo": best_elo,
-            "history": history,
-        },
-        tmp_path,
-    )
-    os.replace(tmp_path, path)
+    payload = {
+        "model": model.state_dict(),
+        "optimizer": opt.state_dict() if opt is not None else None,
+        "config": model.config_dict(),
+        "iteration": iteration,
+        "best_elo": best_elo,
+        "history": history,
+    }
+    try:
+        with open(tmp_path, "wb") as f:
+            torch.save(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def main():
@@ -444,7 +467,7 @@ def main():
 
     os.makedirs(args.out, exist_ok=True)
     device = get_device()
-    use_amp = device.type == "cuda"
+    use_amp = (device.type == "cuda") and torch.cuda.is_bf16_supported()
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
@@ -647,7 +670,6 @@ def main():
                 if best_iter > 0:
                     best_elo += max(0.0, delta_elo)
                 best_iter = it
-                save_checkpoint(best_path, best_model, None, it, best_elo, history)
                 promoted = True
             else:
                 # Roll back to best (and reset stale AdamW moments) if candidate
@@ -671,7 +693,6 @@ def main():
             # immediately so best_teacher.pt is never untrained random weights).
             best_model = copy.deepcopy(model)
             best_iter = it
-            save_checkpoint(best_path, best_model, None, it, best_elo, history)
             promoted = True
 
         # 4. Benchmark against the C++ Handcrafted Alpha-Beta engine (`ab`).
@@ -714,6 +735,8 @@ def main():
         rec["total_minutes"] = round((time.time() - t_all) / 60.0, 2)
         history.append(rec)
 
+        if promoted:
+            save_checkpoint(best_path, best_model, None, it, best_elo, history)
         save_checkpoint(latest_path, model, opt, it, best_elo, history)
         _atomic_write_json(
             hist_path,

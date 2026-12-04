@@ -103,21 +103,30 @@ def save_student_ckpt(path: str, model: StockfishJungleNNUE, epoch: int,
                       val_loss: float, val_corr: float):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp_path = path + ".tmp"
-    torch.save(
-        {
-            "version": 4,
-            "model": model.state_dict(),
-            "config": model.config_dict(),
-            "ft_hidden": model.ft_hidden,
-            "h1_hidden": model.h1_hidden,
-            "h2_hidden": model.h2_hidden,
-            "epoch": epoch,
-            "val_loss": val_loss,
-            "corr": val_corr,
-        },
-        tmp_path,
-    )
-    os.replace(tmp_path, path)
+    payload = {
+        "version": 4,
+        "model": model.state_dict(),
+        "config": model.config_dict(),
+        "ft_hidden": model.ft_hidden,
+        "h1_hidden": model.h1_hidden,
+        "h2_hidden": model.h2_hidden,
+        "epoch": epoch,
+        "val_loss": val_loss,
+        "corr": val_corr,
+    }
+    try:
+        with open(tmp_path, "wb") as f:
+            torch.save(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def evaluate_val(model: StockfishJungleNNUE, board_all, stm_all, w_target_all,
@@ -349,7 +358,7 @@ def main():
         p = min(1.0, float(s - warmup) / float(max(1, total_steps - warmup)))
         return args.lr * (args.min_lr_frac + (1.0 - args.min_lr_frac) * 0.5 * (1.0 + math.cos(math.pi * p)))
 
-    use_amp = device.type == "cuda"
+    use_amp = (device.type == "cuda") and torch.cuda.is_bf16_supported()
     best_val_loss = float("inf")
     best_corr = -2.0
     curve = []
@@ -359,10 +368,11 @@ def main():
     t_start = time.time()
     stop = False
 
-    for epoch in range(1, max_epochs + 1):
+    for ep in range(1, max_epochs + 1):
         if budget > 0 and (time.time() - t_start) / 60.0 >= budget:
             print("  time budget reached, stopping", flush=True)
             break
+        epoch = ep
 
         model.train()
         rng = np.random.default_rng(args.seed + epoch)
@@ -435,12 +445,12 @@ def main():
             epochs_est = max(epoch + 1, int(budget / max(el_min / epoch, 1e-6)))
             total_steps = max(warmup + 1, steps_per_epoch * epochs_est)
 
-        if vm["val_loss"] < best_val_loss:
+        if math.isfinite(vm["val_loss"]) and vm["val_loss"] < best_val_loss:
             best_val_loss = vm["val_loss"]
             save_student_ckpt(os.path.join(args.out, "best.pt"), eval_model,
                               epoch, vm["val_loss"], vm["val_corr_outcome"])
             eval_model.export_v4(os.path.join(args.out, "best_student.nnue"))
-        if vm["val_corr_outcome"] > best_corr:
+        if math.isfinite(vm["val_corr_outcome"]) and vm["val_corr_outcome"] > best_corr:
             best_corr = vm["val_corr_outcome"]
             save_student_ckpt(os.path.join(args.out, "best_corr.pt"), eval_model,
                               epoch, vm["val_loss"], vm["val_corr_outcome"])
@@ -456,6 +466,8 @@ def main():
             os.path.join(args.out, "history.json"),
             {
                 "config": eval_model.config_dict(),
+                "completed": False,
+                "target_epochs": args.epochs if budget <= 0 else None,
                 "best_val_loss": best_val_loss,
                 "best_corr": best_corr,
                 "curve": curve,
@@ -486,17 +498,19 @@ def main():
             **{k: round(v, 6) for k, v in vm.items()},
             "minutes": round((time.time() - t_start) / 60.0, 2),
         })
-        _atomic_write_json(
-            os.path.join(args.out, "history.json"),
-            {
-                "config": final_model.config_dict(),
-                "best_val_loss": best_val_loss,
-                "best_corr": best_corr,
-                "curve": curve,
-            },
-        )
     save_student_ckpt(os.path.join(args.out, "last.pt"),
                       final_model, epoch, vm["val_loss"], vm["val_corr_outcome"])
+    _atomic_write_json(
+        os.path.join(args.out, "history.json"),
+        {
+            "config": final_model.config_dict(),
+            "completed": True,
+            "target_epochs": args.epochs if budget <= 0 else None,
+            "best_val_loss": best_val_loss,
+            "best_corr": best_corr,
+            "curve": curve,
+        },
+    )
     print(f"\n==> Student training done. best val_loss={best_val_loss:.6f}  best corr={best_corr:+.4f}")
     print(f"    exported: {os.path.join(args.out, 'best_student.nnue')}")
     return 0

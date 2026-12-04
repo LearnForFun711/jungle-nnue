@@ -123,25 +123,35 @@ class TeacherReplayBuffer:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         n = self.size
         tmp_path = path + ".tmp"
-        with open(tmp_path, "wb") as f:
-            np.savez(
-                f,
-                capacity=np.int64(self.capacity),
-                size=np.int64(n),
-                write_pos=np.int64(self.write_pos),
-                next_game_uid=np.int64(self.next_game_uid),
-                boards=self.boards[:n],
-                stms=self.stms[:n],
-                plies=self.plies[:n],
-                reps=self.reps[:n],
-                results=self.results[:n],
-                flags=self.flags[:n],
-                root_wdl=self.root_wdl[:n],
-                aux_mat=self.aux_mat[:n],
-                policies=self.policies[:n],
-                game_ids=self.game_ids[:n],
-            )
-        os.replace(tmp_path, path)
+        try:
+            with open(tmp_path, "wb") as f:
+                np.savez(
+                    f,
+                    capacity=np.int64(self.capacity),
+                    size=np.int64(n),
+                    write_pos=np.int64(self.write_pos),
+                    next_game_uid=np.int64(self.next_game_uid),
+                    boards=self.boards[:n],
+                    stms=self.stms[:n],
+                    plies=self.plies[:n],
+                    reps=self.reps[:n],
+                    results=self.results[:n],
+                    flags=self.flags[:n],
+                    root_wdl=self.root_wdl[:n],
+                    aux_mat=self.aux_mat[:n],
+                    policies=self.policies[:n],
+                    game_ids=self.game_ids[:n],
+                )
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
 
     def load(self, path: str) -> bool:
         if not os.path.exists(path):
