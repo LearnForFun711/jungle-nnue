@@ -575,18 +575,20 @@ struct Evaluator {
     bool uses_nnue() const { return net.valid(); }
 
     int stm_ = RED;
+    int piece_count_[2] = {0, 0};
 
     int eval(const Position& pos) {
         if (uses_nnue()) {
-            nnue_refresh(net, pos);
-            stm_ = pos.stm;
-            return forward_value();
+            refresh(pos);
+            return eval_cached(pos);
         }
         return jungle::evaluate(pos);
     }
 
     int eval_cached(const Position& pos) {
         if (!uses_nnue()) return jungle::evaluate(pos);
+        if (piece_count_[stm_] == 0) return -STUCK_SCORE;
+        if (piece_count_[stm_ ^ 1] == 0) return STUCK_SCORE;
         return forward_value();
     }
 
@@ -594,11 +596,20 @@ struct Evaluator {
         if (!uses_nnue()) return;
         nnue_refresh(net, pos);
         stm_ = pos.stm;
+        piece_count_[RED] = 0;
+        piece_count_[BLACK] = 0;
+        for (int s = 0; s < NUM_SQ; ++s) {
+            const int p = pos.board[s];
+            if (p) ++piece_count_[piece_color(p)];
+        }
     }
 
     void on_move(int from, int to, int moved, int captured, bool forward) {
         if (!uses_nnue()) return;
         nnue_move_piece(net, from, to, moved, captured, forward);
+        if (captured) {
+            piece_count_[piece_color(captured)] += forward ? -1 : +1;
+        }
         stm_ ^= 1;
     }
 

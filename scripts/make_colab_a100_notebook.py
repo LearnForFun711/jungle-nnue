@@ -74,6 +74,12 @@ else:
     WORK_DIR = "/content/jungle-nnue-a100"
 
 os.makedirs(WORK_DIR, exist_ok=True)
+TEACHER_DIR = os.path.join(WORK_DIR, "teacher")
+SHARD_DIR   = os.path.join(WORK_DIR, "student_shards")
+STUDENT_DIR = os.path.join(WORK_DIR, "students")
+os.makedirs(TEACHER_DIR, exist_ok=True)
+os.makedirs(SHARD_DIR, exist_ok=True)
+os.makedirs(STUDENT_DIR, exist_ok=True)
 print("WORK_DIR:", WORK_DIR)
 """),
     md("## 2. Clone Repository (`alphazero-stockfish-nnue` branch), Build C++ Engines & Run Sanity Checks"),
@@ -245,9 +251,9 @@ print(f"\\nTotal generated student dataset: {len(shards)} shards, {total_pos:,} 
     md("""
 ## 6. Phase 3 — Train Stockfish NNUE v4 Student Networks
 
-Trains fast Stockfish-style NNUE v4 students (`(1008 -> FT)x2 -> SCReLU -> 32 -> 32 -> 1` + PSQT) using **Stockfish WDL sigmoid power-2.5 loss**, quiet-position filtering, game-level validation split, horizontal mirror augmentation, weight clipping, and EMA.
+Trains fast Stockfish-style NNUE v4 students (`(1008 -> FT)x2 -> SCReLU -> H1 -> SCReLU -> H2 -> SCReLU -> 1` + PSQT) using **Stockfish WDL sigmoid power-2.5 loss**, quiet-position filtering, game-level validation split, horizontal mirror augmentation, weight clipping, and EMA.
 
-We train three candidate widths (`192`, `256`, `384`) so we can pick the fastest-and-strongest network by real playing strength in Phase 4.
+We train four candidate architectures (`128/32/32`, `192/32/32`, `256/16/32`, `256/32/32`) so we can pick the fastest-and-strongest network by real playing strength in Phase 4. Already-trained candidates are skipped automatically on resume (set `FORCE_RETRAIN_STUDENTS=1` to overwrite).
 """),
     code("""
 import json, os, subprocess, sys
@@ -256,7 +262,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from IPython.display import Image, display
 
-STUDENT_DIR = os.path.join(WORK_DIR, "students")
+STUDENT_DIR = globals().get("STUDENT_DIR", os.path.join(WORK_DIR, "students"))
+SHARD_DIR   = globals().get("SHARD_DIR", os.path.join(WORK_DIR, "student_shards"))
 os.makedirs(STUDENT_DIR, exist_ok=True)
 
 # (ft_hidden, h1, h2, result_weight)
@@ -267,12 +274,19 @@ STUDENT_CONFIGS = [
     (256, 32, 32, 0.35),
 ]
 STUDENT_EPOCHS = int(os.environ.get("STUDENT_EPOCHS", "50"))
+FORCE_RETRAIN  = os.environ.get("FORCE_RETRAIN_STUDENTS", "0") == "1"
 SHARD_GLOB = os.path.join(SHARD_DIR, "*.jbin")
 
 candidates = []
 for ft, h1, h2, rw in STUDENT_CONFIGS:
     name = f"sf_v4_{ft}_{h1}_{h2}_rw{int(rw*100)}"
     out_dir = os.path.join(STUDENT_DIR, name)
+    if (not FORCE_RETRAIN
+            and os.path.exists(os.path.join(out_dir, "best_student.nnue"))
+            and os.path.exists(os.path.join(out_dir, "history.json"))):
+        print(f"=== Skipping {name} (already trained; set FORCE_RETRAIN_STUDENTS=1 to retrain) ===")
+        candidates.append((name, out_dir))
+        continue
     print(f"\\n=== Training Stockfish NNUE v4 candidate: {name} ===", flush=True)
     cmd = [
         sys.executable, "-u", "train/train_student.py",
@@ -324,11 +338,23 @@ Every trained Student candidate is checked for:
     code("""
 import json, os, shutil, subprocess, sys
 
+STUDENT_DIR  = globals().get("STUDENT_DIR", os.path.join(WORK_DIR, "students"))
 THREADS      = str(os.cpu_count() or 4)
 SCREEN_GAMES = int(os.environ.get("SCREEN_GAMES", "80"))
 SCREEN_TIME  = float(os.environ.get("SCREEN_TIME", "0.20"))
 FINAL_GAMES  = int(os.environ.get("FINAL_GAMES", "200"))
 FINAL_TIME   = float(os.environ.get("FINAL_TIME", "0.50"))
+
+# Auto-discover trained candidates on disk if resuming directly at Phase 4.
+if "candidates" not in globals() or not candidates:
+    candidates = [
+        (d, os.path.join(STUDENT_DIR, d))
+        for d in sorted(os.listdir(STUDENT_DIR))
+        if os.path.exists(os.path.join(STUDENT_DIR, d, "best_student.nnue"))
+        and os.path.exists(os.path.join(STUDENT_DIR, d, "best.pt"))
+    ]
+if not candidates:
+    raise SystemExit(f"No trained Student models found in {STUDENT_DIR}")
 
 results = []
 for name, out_dir in candidates:

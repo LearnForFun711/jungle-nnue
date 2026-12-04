@@ -140,6 +140,7 @@ EngineConfig parse_engine(const std::string& spec, const Options& o) {
 int main(int argc, char** argv) {
     Options o;
     std::string engine_a = "ab", engine_b = "ab";
+    std::string cli_nnue_a, cli_nnue_b;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
@@ -152,24 +153,43 @@ int main(int argc, char** argv) {
         else if (a == "--random-plies") o.random_plies = std::stoi(next());
         else if (a == "--engine-a") engine_a = next();
         else if (a == "--engine-b") engine_b = next();
-        else if (a == "--nnue") o.a.nnue_path = next();
-        else if (a == "--opponent-nnue") { o.b.nnue_path = next(); }
+        else if (a == "--nnue") cli_nnue_a = next();
+        else if (a == "--opponent-nnue") cli_nnue_b = next();
     }
 
-    o.a = parse_engine(engine_a, o);
-    o.b = parse_engine(engine_b, o);
-    // "--nnue path" applies to the A engine, "--opponent-nnue path" to B.
-    if (o.a.nnue_path.empty() && !engine_a.empty() && engine_a.find("nnue") != std::string::npos)
-        o.a.nnue_path = o.a.nnue_path;
+    // Seed o.a.nnue_path so `--engine-a ab:nnue --nnue path` works as well as
+    // `--nnue path` directly.
+    o.a.nnue_path = cli_nnue_a;
+    o.b.nnue_path = cli_nnue_b;
     {
         EngineConfig parsed_a = parse_engine(engine_a, o);
-        parsed_a.nnue_path = o.a.nnue_path.empty() ? parsed_a.nnue_path : o.a.nnue_path;
+        if (parsed_a.nnue_path.empty() && !cli_nnue_a.empty())
+            parsed_a.nnue_path = cli_nnue_a;
         parsed_a.use_nnue = !parsed_a.nnue_path.empty();
         o.a = parsed_a;
+
         EngineConfig parsed_b = parse_engine(engine_b, o);
-        parsed_b.nnue_path = o.b.nnue_path.empty() ? parsed_b.nnue_path : o.b.nnue_path;
+        if (parsed_b.nnue_path.empty() && !cli_nnue_b.empty())
+            parsed_b.nnue_path = cli_nnue_b;
         parsed_b.use_nnue = !parsed_b.nnue_path.empty();
         o.b = parsed_b;
+    }
+
+    // Fail fast if a requested NNUE file cannot be loaded instead of silently
+    // falling back to handcrafted evaluation.
+    if (o.a.use_nnue) {
+        NnueNetwork check_net;
+        if (!nnue_load(o.a.nnue_path, check_net)) {
+            std::fprintf(stderr, "ERROR: cannot load engine-a NNUE: %s\n", o.a.nnue_path.c_str());
+            return 1;
+        }
+    }
+    if (o.b.use_nnue) {
+        NnueNetwork check_net;
+        if (!nnue_load(o.b.nnue_path, check_net)) {
+            std::fprintf(stderr, "ERROR: cannot load engine-b NNUE: %s\n", o.b.nnue_path.c_str());
+            return 1;
+        }
     }
 
     const int threads = std::max(1, o.threads);

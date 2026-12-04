@@ -80,10 +80,10 @@ int main(int argc, char** argv) {
                     el / sims * 1e6, sims / el);
     }
 
-    // NNUE evaluation breakdown.
+    // NNUE evaluation breakdown (v3 only).
     {
         NnueNetwork net;
-        if (nnue_load("../build/net_256_128.nnue", net)) {
+        if (nnue_load("../build/net_256_128.nnue", net) && net.version == 3) {
             const int FH = net.ft_hidden, H = net.hidden;
             nnue_refresh(net, pos);
             int8_t ft_red[1024], ft_black[1024];

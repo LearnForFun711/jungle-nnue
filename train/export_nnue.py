@@ -41,7 +41,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from model import JungleNNUE  # noqa: E402
-from model_v4 import StockfishJungleNNUE  # noqa: E402
+from model_v4 import StockfishJungleNNUE, load_nnue_v4  # noqa: E402
 
 MAGIC = b"JNNUE\x00\x00\x00"
 NUM_BUCKETS = 16
@@ -104,6 +104,9 @@ def load_nnue(path):
     magic = take(8)
     if magic != MAGIC:
         raise ValueError(f"{path}: not a JNNUE file")
+    (version_peek,) = struct.unpack("<I", blob[8:12])
+    if version_peek == 4:
+        return load_nnue_v4(path)
     version, ft_hidden, hidden, num_layers, buckets, squares = struct.unpack(
         "<6I", take(24))
     if version != 3:

@@ -100,6 +100,9 @@ class StockfishJungleNNUE(nn.Module):
         self.h1.weight.clamp_(-max_w, max_w)
         self.h2.weight.clamp_(-max_w, max_w)
         self.out.weight.clamp_(-max_w, max_w)
+        self.h1.bias.clamp_(-100.0, 100.0)
+        self.h2.bias.clamp_(-100.0, 100.0)
+        self.out.bias.clamp_(-100.0, 100.0)
         # Keep FT weights safely within int16 accumulator range even with 16 pieces.
         self.ft.weight.clamp_(-8.0, 8.0)
         self.ft.bias.clamp_(-8.0, 8.0)

@@ -25,8 +25,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -210,20 +212,118 @@ inline Position make_paired_opening(uint64_t seed, int pair_idx, int random_plie
 // Batched Multi-Game MCTS Runner
 // ---------------------------------------------------------------------------
 
+// Persistent low-overhead thread pool so hot collect/advance batches never
+// pay repeated OS pthread create/join overhead (thousands of calls per iter).
+class SlotThreadPool {
+public:
+    explicit SlotThreadPool(int nthreads) {
+        const int workers = std::max(0, nthreads - 1);
+        threads_.reserve(workers);
+        for (int i = 0; i < workers; ++i) {
+            threads_.emplace_back([this]() { worker_loop(); });
+        }
+    }
+
+    ~SlotThreadPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++gen_;
+        }
+        cv_start_.notify_all();
+        for (auto& th : threads_) th.join();
+    }
+
+    SlotThreadPool(const SlotThreadPool&) = delete;
+    SlotThreadPool& operator=(const SlotThreadPool&) = delete;
+
+    template <typename Fn>
+    void parallel_for(int count, Fn&& fn) {
+        if (count <= 0) return;
+        if (threads_.empty() || count == 1) {
+            for (int i = 0; i < count; ++i) fn(i);
+            return;
+        }
+        std::function<void(int)> wrapper(fn);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            task_ = &wrapper;
+            total_ = count;
+            cursor_.store(0, std::memory_order_relaxed);
+            remaining_workers_ = int(threads_.size());
+            ++gen_;
+        }
+        cv_start_.notify_all();
+        drain();
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [this]() { return remaining_workers_ == 0; });
+        task_ = nullptr;
+    }
+
+private:
+    void drain() {
+        while (true) {
+            const int idx = cursor_.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= total_) break;
+            (*task_)(idx);
+        }
+    }
+
+    void worker_loop() {
+        uint64_t my_gen = 0;
+        while (true) {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_start_.wait(lk, [&]() { return gen_ != my_gen; });
+            if (stop_) return;
+            my_gen = gen_;
+            lk.unlock();
+            drain();
+            lk.lock();
+            if (--remaining_workers_ == 0) {
+                cv_done_.notify_one();
+            }
+        }
+    }
+
+    std::vector<std::thread> threads_;
+    std::mutex mu_;
+    std::condition_variable cv_start_;
+    std::condition_variable cv_done_;
+    uint64_t gen_ = 0;
+    bool stop_ = false;
+    int remaining_workers_ = 0;
+    int total_ = 0;
+    std::atomic<int> cursor_{0};
+    std::function<void(int)>* task_ = nullptr;
+};
+
 class TeacherBatchRunner {
 public:
-    explicit TeacherBatchRunner(const TeacherConfig& cfg) : cfg_(cfg) {
+    explicit TeacherBatchRunner(const TeacherConfig& cfg)
+        : cfg_(cfg),
+          pool_(std::max(1, std::min(cfg_.num_threads,
+                std::max(1, std::min(cfg_.num_slots, std::max(1, cfg_.total_games)))))) {
+        // Initialize static lookup tables on the main thread before worker use.
+        (void)terrain();
+        (void)zobrist();
+        (void)eval_tables();
+
         const int nslots = std::max(1, std::min(cfg_.num_slots, std::max(1, cfg_.total_games)));
         slots_.resize(nslots);
+        per_slot_.resize(nslots);
+        const int want_leaves = std::max(1, cfg_.leaves_per_game);
         for (int i = 0; i < nslots; ++i) {
             slots_[i].slot_id = i;
             slots_[i].rng.seed(cfg_.seed ^ (uint64_t(i + 1) * 0xBF58476D1CE4E5B9ULL));
+            per_slot_[i].reserve(want_leaves);
             if (cfg_.mode == 2) {
                 Evaluator ev;  // handcrafted
                 slots_[i].ab_searcher = std::make_unique<Searcher>(ev, 16);
             }
-            start_next_game(slots_[i]);
         }
+        pool_.parallel_for(nslots, [&](int i) {
+            start_next_game(slots_[i]);
+        });
     }
 
     // Collect up to `max_batch` neural network leaf evaluation requests across
@@ -232,34 +332,19 @@ public:
                       int max_batch) {
         pending_.clear();
         const int nslots = int(slots_.size());
-        const int nthreads = std::max(1, std::min(cfg_.num_threads, nslots));
 
-        std::vector<std::vector<LocalReq>> per_slot(nslots);
-        std::atomic<int> slot_cursor{0};
-
-        auto worker = [&]() {
-            while (true) {
-                const int s = slot_cursor.fetch_add(1);
-                if (s >= nslots) break;
-                step_slot_collect(slots_[s], per_slot[s]);
-            }
-        };
-
-        if (nthreads == 1) {
-            worker();
-        } else {
-            std::vector<std::thread> pool;
-            pool.reserve(nthreads);
-            for (int t = 0; t < nthreads; ++t) pool.emplace_back(worker);
-            for (auto& th : pool) th.join();
-        }
+        pool_.parallel_for(nslots, [&](int s) {
+            per_slot_[s].clear();
+            step_slot_collect(slots_[s], per_slot_[s]);
+        });
 
         // Pack all collected requests contiguously into the caller's buffers.
+        // Iterate ALL slots (even after count == max_batch) so every overflow
+        // request has its pending_eval and virtual-loss flags cleanly cancelled!
         int count = 0;
-        for (int s = 0; s < nslots && count < max_batch; ++s) {
-            for (const LocalReq& req : per_slot[s]) {
+        for (int s = 0; s < nslots; ++s) {
+            for (const LocalReq& req : per_slot_[s]) {
                 if (count >= max_batch) {
-                    // Undo virtual loss & pending flag for any request we couldn't fit.
                     cancel_pending(slots_[s], req);
                     continue;
                 }
@@ -286,8 +371,6 @@ public:
     void apply_evals(const float* in_policy_probs, const float* in_wdl_probs,
                      int batch_size) {
         const int n = std::min(batch_size, int(pending_.size()));
-        // Group pending indices by slot so each slot can be processed cleanly
-        // (and safely in parallel if multiple slots are active).
         for (int i = 0; i < n; ++i) {
             const PendingLeaf& pl = pending_[i];
             GameSlot& slot = slots_[pl.slot];
@@ -297,13 +380,14 @@ public:
         }
         pending_.clear();
 
-        // Advance any slot that reached its simulation target for the current move.
+        // Advance any slot that reached its simulation target in parallel
+        // (especially important in mode 2 where handcrafted AB runs per slot).
         const int nslots = int(slots_.size());
-        for (int s = 0; s < nslots; ++s) {
+        pool_.parallel_for(nslots, [&](int s) {
             if (!slots_[s].done && slots_[s].sims_done >= slots_[s].target_sims) {
                 finish_move_and_advance(slots_[s]);
             }
-        }
+        });
     }
 
     int pop_samples(TeacherSample* out, int max_samples) {
@@ -655,15 +739,16 @@ private:
         }
     }
 
-    // Immediate expansion of a node that has a 1-move den-entry win.
+    // Immediate expansion of a node that has one or more 1-move den-entry wins.
     void expand_tactical_win(GameSlot& slot, uint32_t leaf_idx, const Position& pos,
-                             const Move* moves, int n, int win_idx) {
+                             const Move* moves, int n, int n_wins) {
         const uint32_t base = uint32_t(slot.nodes.size());
         slot.nodes.resize(base + size_t(n));
         slot.nodes[leaf_idx].first_child = base;
         slot.nodes[leaf_idx].num_children = uint16_t(n);
         slot.nodes[leaf_idx].expanded = 1;
 
+        const float win_prior = 1.0f / float(std::max(1, n_wins));
         for (int i = 0; i < n; ++i) {
             Node& c = slot.nodes[base + i];
             c.parent = leaf_idx;
@@ -674,8 +759,9 @@ private:
             Position cp = pos;
             make_move(cp, moves[i]);
             c.key = cp.key;
-            c.prior = (i == win_idx) ? 1.0f : 0.0f;
-            if (terrain().den_owner[moves[i].to] == opposite_color(pos.stm)) {
+            const bool is_win = (terrain().den_owner[moves[i].to] == opposite_color(pos.stm));
+            c.prior = is_win ? win_prior : 0.0f;
+            if (is_win) {
                 c.terminal = -1;
             } else if (int(cp.ply) >= cfg_.max_ply ||
                        count_total_reps(slot, leaf_idx, cp.key) >= 2) {
@@ -785,15 +871,14 @@ private:
                 }
 
                 // Exact 1-move den-entry win solver!
-                int win_idx = -1;
+                int n_wins = 0;
                 for (int i = 0; i < nm; ++i) {
                     if (terrain().den_owner[moves[i].to] == opposite_color(pos.stm)) {
-                        win_idx = i;
-                        break;
+                        ++n_wins;
                     }
                 }
-                if (win_idx >= 0) {
-                    expand_tactical_win(slot, cur, pos, moves, nm, win_idx);
+                if (n_wins > 0) {
+                    expand_tactical_win(slot, cur, pos, moves, nm, n_wins);
                     backup_path(slot, out_req.path, depth, 1.0f, 0.0f, 0.0f, true);
                     return 0;
                 }
@@ -890,13 +975,32 @@ private:
         uint32_t total_visits = 0;
         uint32_t best_visits = 0;
         uint32_t best_child = root.first_child;
+        float best_prior = -1.0f;
+        float total_prior = 0.0f;
         for (uint16_t i = 0; i < root.num_children; ++i) {
             const Node& c = slot.nodes[root.first_child + i];
             total_visits += c.visits;
+            total_prior += std::max(0.0f, c.prior);
             if (c.visits > best_visits) {
                 best_visits = c.visits;
                 best_child = root.first_child + i;
             }
+            if (c.prior > best_prior) {
+                best_prior = c.prior;
+            }
+        }
+        if (total_visits == 0) {
+            // Only root was expanded (e.g., target_sims == 1): fall back to
+            // child priors (which puts 1.0 on any 1-move den win) instead of
+            // picking a random legal move.
+            uint32_t tied[128];
+            int nt = 0;
+            for (uint16_t i = 0; i < root.num_children; ++i) {
+                const uint32_t cid = root.first_child + i;
+                if (slot.nodes[cid].prior >= best_prior - 1e-6f) tied[nt++] = cid;
+            }
+            best_child = (nt > 1) ? tied[slot.rng() % nt]
+                                  : (nt == 1 ? tied[0] : root.first_child);
         }
 
         const float root_q = root.visits ? (root.value_sum / float(root.visits)) : 0.0f;
@@ -952,9 +1056,10 @@ private:
                 double weights[128];
                 double wsum = 0.0;
                 const double inv_t = 1.0 / double(temp);
+                const double inv_best = 1.0 / double(std::max<uint32_t>(1, best_visits));
                 for (uint16_t i = 0; i < root.num_children; ++i) {
                     const uint32_t v = slot.nodes[root.first_child + i].visits;
-                    weights[i] = (v > 0) ? std::pow(double(v), inv_t) : 0.0;
+                    weights[i] = (v > 0) ? std::pow(double(v) * inv_best, inv_t) : 0.0;
                     wsum += weights[i];
                 }
                 if (wsum > 0.0) {
@@ -965,7 +1070,7 @@ private:
                         if (r <= 0.0) { chosen_idx = root.first_child + i; break; }
                     }
                 }
-            } else {
+            } else if (total_visits > 0) {
                 // Random tie-break among moves tied for best_visits.
                 uint32_t tied[128];
                 int nt = 0;
@@ -974,6 +1079,9 @@ private:
                     if (slot.nodes[cid].visits == best_visits) tied[nt++] = cid;
                 }
                 if (nt > 1) chosen_idx = tied[slot.rng() % nt];
+            } else {
+                // total_visits == 0: best_child was already selected by highest prior.
+                chosen_idx = best_child;
             }
         }
 
@@ -1005,6 +1113,12 @@ private:
                 for (uint16_t i = 0; i < root.num_children; ++i) {
                     const Node& c = slot.nodes[root.first_child + i];
                     smp.policy[c.action] = float(c.visits) * inv;
+                }
+            } else if (total_prior > 1e-8f) {
+                const float inv = 1.0f / total_prior;
+                for (uint16_t i = 0; i < root.num_children; ++i) {
+                    const Node& c = slot.nodes[root.first_child + i];
+                    smp.policy[c.action] = std::max(0.0f, c.prior) * inv;
                 }
             } else {
                 const float unif = 1.0f / float(root.num_children);
@@ -1055,6 +1169,7 @@ private:
 
     TeacherConfig cfg_;
     std::vector<GameSlot> slots_;
+    std::vector<std::vector<LocalReq>> per_slot_;
     std::vector<PendingLeaf> pending_;
 
     std::atomic<int> next_game_id_{0};
@@ -1074,6 +1189,9 @@ private:
 
     mutable std::mutex sample_mu_;
     std::vector<TeacherSample> finished_samples_;
+
+    // Declared last so worker threads are joined FIRST on destruction.
+    SlotThreadPool pool_;
 };
 
 }  // namespace jungle

@@ -93,10 +93,12 @@ int main(int argc, char** argv) {
     std::mt19937_64 rng(20241023ULL);
     double worst_value = 0.0;
     int    worst_acc   = 0;
+    int    worst_psqt  = 0;
     long   checks      = 0;
     long   undo_checks = 0;
 
-    std::vector<int32_t> acc_red_full, acc_black_full;
+    Evaluator ev_ref;
+    ev_ref.net = net;
 
     for (int g = 0; g < games; ++g) {
         Position pos;
@@ -109,21 +111,26 @@ int main(int argc, char** argv) {
         std::vector<Done> done;
 
         for (int ply = 0; ply < plies; ++ply) {
-            // --- compare incremental vs. full refresh --------------------
+            // --- compare truly cumulative incremental state vs full refresh ---
+            // Keep `ev` purely incremental for the entire game (never refresh
+            // `ev` mid-game!) and compute the ground truth on `ev_ref`.
             const int v_inc = ev.eval_cached(pos);
-            const int v_full = ev.eval(pos);           // refreshes + resets stm_
+            const int v_full = ev_ref.eval(pos);
             worst_value = std::max(worst_value, std::abs(double(v_inc - v_full)) / 1000.0);
             ++checks;
 
-            // --- compare the raw accumulators ---------------------------
-            nnue_refresh(net, pos);                    // net is now "full"
-            for (uint32_t h = 0; h < net.ft_hidden; ++h) {
-                worst_acc = std::max(worst_acc, std::abs(net.acc[RED][h] - ev.net.acc[RED][h]));
-                worst_acc = std::max(worst_acc, std::abs(net.acc[BLACK][h] - ev.net.acc[BLACK][h]));
+            // --- compare the raw FT & PSQT accumulators ----------------------
+            for (uint32_t h = 0; h < ev_ref.net.ft_hidden; ++h) {
+                worst_acc = std::max(worst_acc, std::abs(ev_ref.net.acc[RED][h] - ev.net.acc[RED][h]));
+                worst_acc = std::max(worst_acc, std::abs(ev_ref.net.acc[BLACK][h] - ev.net.acc[BLACK][h]));
             }
-            // Put the evaluator's incremental state back (nnue_refresh above
-            // only touched the local copy `net`, not ev.net).
-            ev.refresh(pos);
+            worst_psqt = std::max(worst_psqt, std::abs(ev_ref.net.psqt_acc[RED] - ev.net.psqt_acc[RED]));
+            worst_psqt = std::max(worst_psqt, std::abs(ev_ref.net.psqt_acc[BLACK] - ev.net.psqt_acc[BLACK]));
+            if (ev_ref.piece_count_[RED] != ev.piece_count_[RED] ||
+                ev_ref.piece_count_[BLACK] != ev.piece_count_[BLACK]) {
+                std::fprintf(stderr, "FAIL: piece_count drifted\n");
+                return 1;
+            }
 
             // --- undo half of the moves occasionally ---------------------
             if (!done.empty() && (rng() % 3 == 0)) {
@@ -155,7 +162,8 @@ int main(int argc, char** argv) {
     std::printf("positions checked : %ld  (undo steps: %ld)\n", checks, undo_checks);
     std::printf("max |value diff|   : %.6f\n", worst_value);
     std::printf("max |accum diff|   : %d\n", worst_acc);
-    if (worst_value > 1e-6 || worst_acc != 0) {
+    std::printf("max |psqt diff|    : %d\n", worst_psqt);
+    if (worst_value > 1e-6 || worst_acc != 0 || worst_psqt != 0) {
         std::printf("FAIL: incremental accumulators drifted from the full refresh\n");
         return 1;
     }

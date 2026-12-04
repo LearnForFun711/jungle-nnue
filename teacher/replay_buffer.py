@@ -80,7 +80,12 @@ class TeacherReplayBuffer:
         self.game_ids[lo:hi] = gids
 
     def split_train_val_indices(self, val_frac: float = 0.05, seed: int = 0):
-        """Game-level train/val split (zero leakage between games)."""
+        """Deterministic game-level train/val split with ZERO cross-iteration leakage.
+
+        Membership depends solely on `(game_id, seed)` via a 64-bit hash, so a
+        game assigned to validation stays in validation across all RL iterations
+        and is never leaked into training (and vice versa).
+        """
         n = self.size
         if n <= 1:
             idx = np.arange(n)
@@ -90,10 +95,26 @@ class TeacherReplayBuffer:
         if len(unique_g) < 2:
             cut = max(1, min(n - 1, int(round(n * val_frac))))
             return np.arange(cut, n), np.arange(0, cut)
-        rng = np.random.default_rng(seed)
-        perm_g = rng.permutation(unique_g)
-        n_val_g = max(1, min(len(unique_g) - 1, int(round(len(unique_g) * val_frac))))
-        is_val = np.isin(gids, perm_g[:n_val_g])
+
+        # SplitMix64-style deterministic hash of game_id + seed.
+        with np.errstate(over="ignore"):
+            z = unique_g.astype(np.uint64) + np.uint64(seed) * np.uint64(0x9E3779B97F4A7C15)
+            z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+            z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+            z = z ^ (z >> np.uint64(31))
+        # Map to [0, 1) using top 32 bits.
+        u = (z >> np.uint64(32)).astype(np.float64) / float(1 << 32)
+
+        val_g = unique_g[u < float(val_frac)]
+        if len(val_g) == 0:
+            # Ensure at least one validation game when total games is small.
+            val_g = unique_g[int(np.argmin(u)) : int(np.argmin(u)) + 1]
+        elif len(val_g) == len(unique_g):
+            # Ensure at least one training game.
+            keep_tr = int(np.argmax(u))
+            val_g = np.delete(unique_g, keep_tr)
+
+        is_val = np.isin(gids, val_g)
         val_idx = np.flatnonzero(is_val)
         tr_idx = np.flatnonzero(~is_val)
         return tr_idx, val_idx
@@ -101,23 +122,26 @@ class TeacherReplayBuffer:
     def save(self, path: str):
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         n = self.size
-        np.savez(
-            path,
-            capacity=np.int64(self.capacity),
-            size=np.int64(n),
-            write_pos=np.int64(self.write_pos),
-            next_game_uid=np.int64(self.next_game_uid),
-            boards=self.boards[:n],
-            stms=self.stms[:n],
-            plies=self.plies[:n],
-            reps=self.reps[:n],
-            results=self.results[:n],
-            flags=self.flags[:n],
-            root_wdl=self.root_wdl[:n],
-            aux_mat=self.aux_mat[:n],
-            policies=self.policies[:n],
-            game_ids=self.game_ids[:n],
-        )
+        tmp_path = path + ".tmp"
+        with open(tmp_path, "wb") as f:
+            np.savez(
+                f,
+                capacity=np.int64(self.capacity),
+                size=np.int64(n),
+                write_pos=np.int64(self.write_pos),
+                next_game_uid=np.int64(self.next_game_uid),
+                boards=self.boards[:n],
+                stms=self.stms[:n],
+                plies=self.plies[:n],
+                reps=self.reps[:n],
+                results=self.results[:n],
+                flags=self.flags[:n],
+                root_wdl=self.root_wdl[:n],
+                aux_mat=self.aux_mat[:n],
+                policies=self.policies[:n],
+                game_ids=self.game_ids[:n],
+            )
+        os.replace(tmp_path, path)
 
     def load(self, path: str) -> bool:
         if not os.path.exists(path):

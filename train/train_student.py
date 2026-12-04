@@ -84,6 +84,7 @@ def update_ema(ema_model: StockfishJungleNNUE, model: StockfishJungleNNUE, decay
 def save_student_ckpt(path: str, model: StockfishJungleNNUE, epoch: int,
                       val_loss: float, val_corr: float):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp_path = path + ".tmp"
     torch.save(
         {
             "version": 4,
@@ -96,8 +97,9 @@ def save_student_ckpt(path: str, model: StockfishJungleNNUE, epoch: int,
             "val_loss": val_loss,
             "corr": val_corr,
         },
-        path,
+        tmp_path,
     )
+    os.replace(tmp_path, path)
 
 
 def evaluate_val(model: StockfishJungleNNUE, board_all, stm_all, w_target_all,
@@ -273,20 +275,17 @@ def main():
     print(f"  parameters    : {n_params:,}", flush=True)
 
     # Separate weight decay: apply weight decay to linear weights, NOT to biases or PSQT.
-    decay_params = []
-    no_decay_params = []
-    for name, p in model.named_parameters():
-        if not p.requires_grad:
-            continue
-        if name.endswith("bias") or name == "psqt":
-            no_decay_params.append(p)
-        else:
-            decay_params.append(p)
-
     # Give PSQT a higher LR because it directly outputs centipawns (~100s) while
     # hidden weights are in [-1.98, 1.98].
+    decay_params = [
+        p for name, p in model.named_parameters()
+        if p.requires_grad and not (name.endswith("bias") or name == "psqt")
+    ]
+    bias_params = [
+        p for name, p in model.named_parameters()
+        if p.requires_grad and name.endswith("bias")
+    ]
     psqt_params = [model.psqt]
-    bias_params = [p for n, p in model.named_parameters() if n.endswith("bias")]
     opt = torch.optim.AdamW(
         [
             {"params": decay_params, "lr": args.lr, "weight_decay": args.weight_decay, "lr_mult": 1.0},
@@ -337,6 +336,8 @@ def main():
     best_corr = -2.0
     curve = []
     step = 0
+    epoch = 0
+    vm = None
     t_start = time.time()
     stop = False
 
@@ -444,9 +445,20 @@ def main():
         if stop:
             break
 
+    final_model = ema_model if step > 50 else model
+    if vm is None:
+        vm = evaluate_val(
+            final_model, board_all, stm_all, w_target_all,
+            ds["result"], ds["teacher_q"], va_idx, device, resident,
+            args.wdl_scale, args.loss, args.power, batch_size=args.batch,
+        )
+        best_val_loss = vm["val_loss"]
+        best_corr = vm["val_corr_outcome"]
+        save_student_ckpt(os.path.join(args.out, "best.pt"), final_model,
+                          epoch, vm["val_loss"], vm["val_corr_outcome"])
+        final_model.export_v4(os.path.join(args.out, "best_student.nnue"))
     save_student_ckpt(os.path.join(args.out, "last.pt"),
-                      ema_model if step > 50 else model,
-                      epoch, vm["val_loss"], vm["val_corr_outcome"])
+                      final_model, epoch, vm["val_loss"], vm["val_corr_outcome"])
     print(f"\n==> Student training done. best val_loss={best_val_loss:.6f}  best corr={best_corr:+.4f}")
     print(f"    exported: {os.path.join(args.out, 'best_student.nnue')}")
     return 0

@@ -298,8 +298,21 @@ def run_batched_games(model_a, cfg: CTeacherConfig, device,
         model_b.eval()
 
     max_batch = max(1, int(cfg.num_slots) * max(1, int(cfg.leaves_per_game)))
-    obs_buf = np.empty((max_batch, OBS_CHANNELS, BOARD_H, BOARD_W), dtype=np.float32)
-    mask_buf = np.empty((max_batch, NUM_ACTIONS), dtype=np.uint8)
+    use_pinned = (isinstance(device, torch.device) and device.type == "cuda") or (
+        isinstance(device, str) and device.startswith("cuda")
+    )
+    if use_pinned:
+        obs_host = torch.empty((max_batch, OBS_CHANNELS, BOARD_H, BOARD_W),
+                               dtype=torch.float32, pin_memory=True)
+        mask_host = torch.empty((max_batch, NUM_ACTIONS),
+                                dtype=torch.uint8, pin_memory=True)
+        obs_buf = obs_host.numpy()
+        mask_buf = mask_host.numpy()
+    else:
+        obs_host = None
+        mask_host = None
+        obs_buf = np.empty((max_batch, OBS_CHANNELS, BOARD_H, BOARD_W), dtype=np.float32)
+        mask_buf = np.empty((max_batch, NUM_ACTIONS), dtype=np.uint8)
     net_ids_buf = np.empty((max_batch,), dtype=np.int32)
     pol_out_buf = np.empty((max_batch, NUM_ACTIONS), dtype=np.float32)
     wdl_out_buf = np.empty((max_batch, 3), dtype=np.float32)
@@ -313,56 +326,61 @@ def run_batched_games(model_a, cfg: CTeacherConfig, device,
 
     t0 = time.time()
     try:
-        while True:
-            bsz = lib.tmcts_runner_collect(
-                handle,
-                obs_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                mask_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                net_ids_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                max_batch,
-            )
-            if bsz <= 0:
-                if lib.tmcts_runner_all_done(handle):
-                    break
-                continue
-
-            if model_b is None or cfg.mode != 1:
-                obs_t = torch.from_numpy(obs_buf[:bsz]).to(device)
-                mask_t = torch.from_numpy(mask_buf[:bsz]).to(device)
-                pol_p, wdl_p = model_a.predict_batched(obs_t, mask_t, use_amp=use_amp)
-                pol_out_buf[:bsz] = pol_p.cpu().numpy()
-                wdl_out_buf[:bsz] = wdl_p.cpu().numpy()
-            else:
-                ids = net_ids_buf[:bsz]
-                for nid, mdl in ((0, model_a), (1, model_b)):
-                    idx = np.flatnonzero(ids == nid)
-                    if idx.size == 0:
-                        continue
-                    obs_t = torch.from_numpy(obs_buf[idx]).to(device)
-                    mask_t = torch.from_numpy(mask_buf[idx]).to(device)
-                    pol_p, wdl_p = mdl.predict_batched(obs_t, mask_t, use_amp=use_amp)
-                    pol_out_buf[idx] = pol_p.cpu().numpy()
-                    wdl_out_buf[idx] = wdl_p.cpu().numpy()
-
-            lib.tmcts_runner_apply(
-                handle,
-                pol_out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                wdl_out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                bsz,
-            )
-
-            if collect_samples:
-                while True:
-                    got = lib.tmcts_runner_pop_samples(
-                        handle, pop_chunk.ctypes.data, len(pop_chunk)
-                    )
-                    if got <= 0:
+        with torch.inference_mode():
+            while True:
+                bsz = lib.tmcts_runner_collect(
+                    handle,
+                    obs_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    mask_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    net_ids_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    max_batch,
+                )
+                if bsz <= 0:
+                    if lib.tmcts_runner_all_done(handle):
                         break
-                    chunk_copy = pop_chunk[:got].copy()
-                    if on_samples is not None:
-                        on_samples(chunk_copy)
+                    continue
+
+                if model_b is None or cfg.mode != 1:
+                    if use_pinned:
+                        obs_t = obs_host[:bsz].to(device, non_blocking=True)
+                        mask_t = mask_host[:bsz].to(device, non_blocking=True)
                     else:
-                        collected.append(chunk_copy)
+                        obs_t = torch.from_numpy(obs_buf[:bsz]).to(device)
+                        mask_t = torch.from_numpy(mask_buf[:bsz]).to(device)
+                    pol_p, wdl_p = model_a.predict_batched(obs_t, mask_t, use_amp=use_amp)
+                    pol_out_buf[:bsz] = pol_p.cpu().numpy()
+                    wdl_out_buf[:bsz] = wdl_p.cpu().numpy()
+                else:
+                    ids = net_ids_buf[:bsz]
+                    for nid, mdl in ((0, model_a), (1, model_b)):
+                        idx = np.flatnonzero(ids == nid)
+                        if idx.size == 0:
+                            continue
+                        obs_t = torch.from_numpy(obs_buf[idx]).to(device)
+                        mask_t = torch.from_numpy(mask_buf[idx]).to(device)
+                        pol_p, wdl_p = mdl.predict_batched(obs_t, mask_t, use_amp=use_amp)
+                        pol_out_buf[idx] = pol_p.cpu().numpy()
+                        wdl_out_buf[idx] = wdl_p.cpu().numpy()
+
+                lib.tmcts_runner_apply(
+                    handle,
+                    pol_out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    wdl_out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    bsz,
+                )
+
+                if collect_samples:
+                    while True:
+                        got = lib.tmcts_runner_pop_samples(
+                            handle, pop_chunk.ctypes.data, len(pop_chunk)
+                        )
+                        if got <= 0:
+                            break
+                        chunk_copy = pop_chunk[:got].copy()
+                        if on_samples is not None:
+                            on_samples(chunk_copy)
+                        else:
+                            collected.append(chunk_copy)
 
         # Drain any remaining samples after completion.
         if collect_samples:

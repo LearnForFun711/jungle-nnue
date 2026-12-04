@@ -215,8 +215,10 @@ def compute_teacher_losses(model: JungleTeacherNet, obs, mask, pol_target,
 def train_iteration(model: JungleTeacherNet, opt, buf: TeacherReplayBuffer,
                     steps: int, batch_size: int, max_ply: int,
                     mcts_wdl_weight: float, device, use_amp: bool,
-                    seed: int):
-    tr_idx, va_idx = buf.split_train_val_indices(val_frac=0.05, seed=seed)
+                    seed: int, val_seed: int):
+    # Use fixed `val_seed` so game-level validation split is invariant across
+    # iterations (zero cross-iteration leakage of previously trained games).
+    tr_idx, va_idx = buf.split_train_val_indices(val_frac=0.05, seed=val_seed)
     rng = np.random.default_rng(seed)
 
     model.train()
@@ -286,6 +288,7 @@ def train_iteration(model: JungleTeacherNet, opt, buf: TeacherReplayBuffer,
 def save_checkpoint(path: str, model: JungleTeacherNet, opt, iteration: int,
                     best_elo: float, history: list):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp_path = path + ".tmp"
     torch.save(
         {
             "model": model.state_dict(),
@@ -295,8 +298,9 @@ def save_checkpoint(path: str, model: JungleTeacherNet, opt, iteration: int,
             "best_elo": best_elo,
             "history": history,
         },
-        path,
+        tmp_path,
     )
+    os.replace(tmp_path, path)
 
 
 def main():
@@ -324,6 +328,8 @@ def main():
     ap.add_argument("--arena-games", type=int, default=0)
     ap.add_argument("--arena-sims", type=int, default=0)
     ap.add_argument("--promote-threshold", type=float, default=0.52)
+    ap.add_argument("--selfplay-actor", default="latest", choices=("latest", "best"),
+                    help="'latest' (AlphaZero/KataGo continuous self-play, recommended) or 'best' (strict arena-gated)")
     ap.add_argument("--bench-hc-every", type=int, default=-1)
     ap.add_argument("--bench-hc-games", type=int, default=0)
     ap.add_argument("--bench-hc-sims", type=int, default=0)
@@ -386,8 +392,10 @@ def main():
     hist_path = os.path.join(args.out, "teacher_history.json")
 
     start_iter = 0
+    best_iter = 0
     best_elo = 0.0
     history = []
+    resumed_opt_state = None
 
     resume_ckpt = args.resume
     if resume_ckpt and os.path.isdir(resume_ckpt):
@@ -397,12 +405,15 @@ def main():
     if resume_ckpt and os.path.exists(resume_ckpt):
         model, ck = load_teacher_checkpoint(resume_ckpt, device=device)
         best_model = copy.deepcopy(model)
+        best_iter = int(ck.get("iteration", 0))
         if os.path.exists(best_path):
-            best_model, _ = load_teacher_checkpoint(best_path, device=device)
+            best_model, bck = load_teacher_checkpoint(best_path, device=device)
+            best_iter = int(bck.get("iteration", best_iter))
         start_iter = int(ck.get("iteration", 0))
         best_elo = float(ck.get("best_elo", 0.0))
         history = list(ck.get("history", []))
-        print(f"  resumed from {resume_ckpt} at iteration {start_iter}")
+        resumed_opt_state = ck.get("optimizer", None)
+        print(f"  resumed from {resume_ckpt} at iteration {start_iter} (best_iter={best_iter})")
     else:
         model = build_teacher(
             preset=cfg["model_preset"],
@@ -413,8 +424,15 @@ def main():
 
     n_params = sum(p.numel() for p in model.parameters())
     print(f"  model          : {model.num_blocks}x{model.channels} SE-ResNet ({n_params/1e6:.2f}M params)")
+    print(f"  selfplay actor : {args.selfplay_actor}")
 
     opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=1e-4)
+    if resumed_opt_state is not None:
+        try:
+            opt.load_state_dict(resumed_opt_state)
+            print("  restored optimizer state from checkpoint")
+        except Exception as exc:
+            print(f"  WARNING: could not restore optimizer state ({exc}); starting fresh AdamW")
     buf = TeacherReplayBuffer(capacity=cfg["buffer_capacity"])
     if start_iter > 0 and os.path.exists(buf_path):
         if buf.load(buf_path):
@@ -437,7 +455,11 @@ def main():
         for g in opt.param_groups:
             g["lr"] = lr_now
 
-        # 1. Self-play with current best Teacher using C++ Batched MCTS + GPU.
+        # 1. Self-play using C++ Batched MCTS + GPU.
+        # In modern AlphaZero/KataGo continuous mode ('latest'), self-play uses
+        # the latest trained model every iteration instead of stalling on a stale
+        # actor between periodic arena checkpoints.
+        actor_model = model if args.selfplay_actor == "latest" else best_model
         use_resign = 1 if it >= cfg["resign_start_iter"] else 0
         sp_cfg = make_config(
             num_slots=cfg["num_slots"],
@@ -460,7 +482,7 @@ def main():
             seed=args.seed + it * 10007,
         )
         samples, sp_stats, sp_sec = run_batched_games(
-            best_model, sp_cfg, device, use_amp=use_amp, collect_samples=True
+            actor_model, sp_cfg, device, use_amp=use_amp, collect_samples=True
         )
         buf.add_samples(samples)
 
@@ -490,6 +512,7 @@ def main():
             device=device,
             use_amp=use_amp,
             seed=args.seed + it * 97,
+            val_seed=args.seed,
         )
         tr_sec = time.time() - tr_t0
         print(
@@ -541,15 +564,19 @@ def main():
             n_g = max(1, ar_stats["games_completed"])
             score = (ar_stats["a_wins"] + 0.5 * ar_stats["draws"]) / n_g
             delta_elo = elo_from_score(score)
-            if score >= args.promote_threshold or it == 1:
+            if score >= args.promote_threshold or best_iter == 0:
                 best_model = copy.deepcopy(model)
-                best_elo += max(0.0, delta_elo) if it > 1 else 0.0
+                if best_iter > 0:
+                    best_elo += max(0.0, delta_elo)
+                best_iter = it
                 save_checkpoint(best_path, best_model, None, it, best_elo, history)
                 promoted = True
             else:
-                # Soft-pull back toward best if candidate regressed severely.
+                # Roll back to best (and reset stale AdamW moments) if candidate
+                # regressed severely.
                 if score < 0.42:
                     model.load_state_dict(best_model.state_dict())
+                    opt.state.clear()
             print(
                 f"    arena ({ar_sec:.1f}s): cand vs best = "
                 f"{ar_stats['a_wins']}W/{ar_stats['b_wins']}L/{ar_stats['draws']}D "
@@ -560,9 +587,12 @@ def main():
             rec["arena_score"] = round(score, 4)
             rec["arena_promoted"] = promoted
             rec["best_elo"] = round(best_elo, 1)
-        elif cfg["arena_every"] == 0:
-            # No gating: always promote (KataGo continuous training style).
+        elif cfg["arena_every"] == 0 or best_iter == 0:
+            # Either arena gating is disabled (continuous promotion), OR this is
+            # the very first trained iteration (replace untrained random init
+            # immediately so best_teacher.pt is never untrained random weights).
             best_model = copy.deepcopy(model)
+            best_iter = it
             save_checkpoint(best_path, best_model, None, it, best_elo, history)
             promoted = True
 

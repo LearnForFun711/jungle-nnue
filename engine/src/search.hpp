@@ -185,11 +185,13 @@ private:
     // den is always legal and wins immediately).
     static bool can_enter_enemy_den(const Position& pos) {
         if (pos.stm == RED) {
-            // Black den at (0,3); neighbours (0,2)=2, (0,4)=4, (1,3)=10
+            // Black den at (0,3)=3; neighbours (0,2)=2, (0,4)=4, (1,3)=10
+            if (pos.board[3] != 0) return false;
             const uint8_t a = pos.board[2], b = pos.board[4], c = pos.board[10];
             return (a >= 1 && a <= 8) || (b >= 1 && b <= 8) || (c >= 1 && c <= 8);
         } else {
-            // Red den at (8,3); neighbours (8,2)=58, (8,4)=60, (7,3)=52
+            // Red den at (8,3)=59; neighbours (8,2)=58, (8,4)=60, (7,3)=52
+            if (pos.board[59] != 0) return false;
             const uint8_t a = pos.board[58], b = pos.board[60], c = pos.board[52];
             return (a >= 9) || (b >= 9) || (c >= 9);
         }
