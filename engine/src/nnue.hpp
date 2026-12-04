@@ -122,7 +122,7 @@ struct NnueNetwork {
 //   char[8]  "JNNUE\0\0\0"
 //   uint32   version = 4
 //   uint32   ft_hidden, h1_hidden, h2_hidden, num_buckets (=16), num_squares (=63)
-//   uint32   qa (=127), qb (=64)
+//   uint32   qa (=128), qb (=64)
 //   float32  eval_scale (centipawns, e.g. 400.0)
 //   int16    ft_w_q    [FT_INPUT][ft_hidden]      (transposed)
 //   int16    ft_bias_q [ft_hidden]

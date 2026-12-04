@@ -81,6 +81,24 @@ def update_ema(ema_model: StockfishJungleNNUE, model: StockfishJungleNNUE, decay
         p_ema.mul_(decay).add_(p, alpha=1.0 - decay)
 
 
+def _atomic_write_json(path: str, payload: dict):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp_path = path + ".tmp"
+    try:
+        with open(tmp_path, "w") as f:
+            json.dump(payload, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def save_student_ckpt(path: str, model: StockfishJungleNNUE, epoch: int,
                       val_loss: float, val_corr: float):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -434,13 +452,15 @@ def main():
             **{k: round(v, 6) for k, v in vm.items()},
             "minutes": round(el_min, 2),
         })
-        with open(os.path.join(args.out, "history.json"), "w") as f:
-            json.dump({
+        _atomic_write_json(
+            os.path.join(args.out, "history.json"),
+            {
                 "config": eval_model.config_dict(),
                 "best_val_loss": best_val_loss,
                 "best_corr": best_corr,
                 "curve": curve,
-            }, f, indent=2)
+            },
+        )
 
         if stop:
             break
@@ -457,6 +477,24 @@ def main():
         save_student_ckpt(os.path.join(args.out, "best.pt"), final_model,
                           epoch, vm["val_loss"], vm["val_corr_outcome"])
         final_model.export_v4(os.path.join(args.out, "best_student.nnue"))
+        save_student_ckpt(os.path.join(args.out, "best_corr.pt"), final_model,
+                          epoch, vm["val_loss"], vm["val_corr_outcome"])
+        final_model.export_v4(os.path.join(args.out, "best_student_corr.nnue"))
+        curve.append({
+            "epoch": epoch,
+            "train_loss": None,
+            **{k: round(v, 6) for k, v in vm.items()},
+            "minutes": round((time.time() - t_start) / 60.0, 2),
+        })
+        _atomic_write_json(
+            os.path.join(args.out, "history.json"),
+            {
+                "config": final_model.config_dict(),
+                "best_val_loss": best_val_loss,
+                "best_corr": best_corr,
+                "curve": curve,
+            },
+        )
     save_student_ckpt(os.path.join(args.out, "last.pt"),
                       final_model, epoch, vm["val_loss"], vm["val_corr_outcome"])
     print(f"\n==> Student training done. best val_loss={best_val_loss:.6f}  best corr={best_corr:+.4f}")

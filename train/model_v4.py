@@ -16,7 +16,7 @@ Why this is dramatically stronger and faster than legacy v3:
   2. Squared Clipped ReLU (SCReLU) activation (Stockfish SF15+ standard).
   3. Direct Piece-Square Table (PSQT) residual head for instant material +
      square calibration while hidden layers specialize in tactics/traps/river.
-  4. Fixed-point Stockfish quantization (QA=127 int16 FT accumulators, QB=64
+  4. Fixed-point Stockfish quantization (QA=128 int16 FT accumulators, QB=64
      int8 hidden weights) with simple weight clipping -- no unstable dynamic
      per-row gain/LR scaling loops, and ALL biases properly trained.
   5. Tiny MAC count: (1008->256)x2 -> 32 -> 32 -> 1 uses only ~17.5k MACs
@@ -200,29 +200,41 @@ class StockfishJungleNNUE(nn.Module):
             t.cpu().numpy() for t in self.quantised_tensors()
         )
         os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(MAGIC)
-            f.write(struct.pack(
-                "<8If",
-                VERSION_V4,
-                self.ft_hidden,
-                self.h1_hidden,
-                self.h2_hidden,
-                NUM_BUCKETS,
-                NUM_SQ,
-                self.qa,
-                self.qb,
-                float(self.eval_scale),
-            ))
-            f.write(np.ascontiguousarray(ft_w_q, dtype="<i2").tobytes())
-            f.write(np.ascontiguousarray(ft_b_q, dtype="<i2").tobytes())
-            f.write(np.ascontiguousarray(psqt_q, dtype="<i2").tobytes())
-            f.write(np.ascontiguousarray(h1_w_q, dtype=np.int8).tobytes())
-            f.write(np.ascontiguousarray(h1_b_q, dtype="<i4").tobytes())
-            f.write(np.ascontiguousarray(h2_w_q, dtype=np.int8).tobytes())
-            f.write(np.ascontiguousarray(h2_b_q, dtype="<i4").tobytes())
-            f.write(np.ascontiguousarray(out_w_q, dtype=np.int8).tobytes())
-            f.write(struct.pack("<i", int(out_b_q)))
+        tmp_path = path + ".tmp"
+        try:
+            with open(tmp_path, "wb") as f:
+                f.write(MAGIC)
+                f.write(struct.pack(
+                    "<8If",
+                    VERSION_V4,
+                    self.ft_hidden,
+                    self.h1_hidden,
+                    self.h2_hidden,
+                    NUM_BUCKETS,
+                    NUM_SQ,
+                    self.qa,
+                    self.qb,
+                    float(self.eval_scale),
+                ))
+                f.write(np.ascontiguousarray(ft_w_q, dtype="<i2").tobytes())
+                f.write(np.ascontiguousarray(ft_b_q, dtype="<i2").tobytes())
+                f.write(np.ascontiguousarray(psqt_q, dtype="<i2").tobytes())
+                f.write(np.ascontiguousarray(h1_w_q, dtype=np.int8).tobytes())
+                f.write(np.ascontiguousarray(h1_b_q, dtype="<i4").tobytes())
+                f.write(np.ascontiguousarray(h2_w_q, dtype=np.int8).tobytes())
+                f.write(np.ascontiguousarray(h2_b_q, dtype="<i4").tobytes())
+                f.write(np.ascontiguousarray(out_w_q, dtype=np.int8).tobytes())
+                f.write(struct.pack("<i", int(out_b_q)))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
 
         return {
             "version": VERSION_V4,

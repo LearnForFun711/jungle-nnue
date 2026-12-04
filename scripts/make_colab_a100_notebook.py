@@ -53,7 +53,7 @@ This notebook trains a **superhuman Jungle Chess engine from scratch (zero exter
 """),
     md("## 1. Hardware Check & Workspace / Google Drive Setup"),
     code("""
-import os, subprocess, sys
+import os
 
 import torch
 print("PyTorch:", torch.__version__, "| CUDA available:", torch.cuda.is_available())
@@ -330,13 +330,13 @@ display(Image(filename=splot))
     md("""
 ## 7. Phase 4 — Bit-Exact C++ Parity Verification & Paired-Opening Match vs Handcrafted Engine
 
-Every trained Student candidate is checked for:
+Every trained Student candidate — including both `best_student.nnue` (lowest `val_loss`) and `best_student_corr.nnue` (highest `val_corr_outcome`, whenever distinct) — is checked for:
 1. **Bit-exact PyTorch ↔ C++ forward pass parity** (`scripts/verify_nnue.py`).
 2. **Exact incremental accumulator & PSQT parity** (`./engine/build/nnue_check`).
 3. **Real playing strength** against the handcrafted C++ engine (`ab`) using **paired random openings** (`--random-plies 6`) so every opening is played from both Red and Black!
 """),
     code("""
-import json, os, shutil, subprocess, sys
+import filecmp, json, os, shutil, subprocess, sys
 
 STUDENT_DIR  = globals().get("STUDENT_DIR", os.path.join(WORK_DIR, "students"))
 THREADS      = str(os.cpu_count() or 4)
@@ -356,10 +356,24 @@ if "candidates" not in globals() or not candidates:
 if not candidates:
     raise SystemExit(f"No trained Student models found in {STUDENT_DIR}")
 
-results = []
+# Screen both best-val-loss (`best_student.nnue`) and best-val-corr
+# (`best_student_corr.nnue`, whenever distinct) so we never leave Elo on the
+# table when val_corr_outcome peaks at a different epoch than val_loss.
+entries = []
 for name, out_dir in candidates:
     ckpt = os.path.join(out_dir, "best.pt")
     net  = os.path.join(out_dir, "best_student.nnue")
+    entries.append((name, ckpt, net))
+    corr_ckpt = os.path.join(out_dir, "best_corr.pt")
+    corr_net  = os.path.join(out_dir, "best_student_corr.nnue")
+    if os.path.exists(corr_ckpt) and os.path.exists(corr_net):
+        if not filecmp.cmp(net, corr_net, shallow=False):
+            entries.append((f"{name}:corr", corr_ckpt, corr_net))
+        else:
+            print(f"Skipping {name}:corr (identical to best_student.nnue)")
+
+results = []
+for name, ckpt, net in entries:
     print(f"\\n=== Verifying {name} ===")
     subprocess.run([sys.executable, "scripts/verify_nnue.py",
                     "--checkpoint", ckpt, "--net", net, "--positions", "200"], check=True)
@@ -373,11 +387,13 @@ for name, out_dir in candidates:
         capture_output=True, text=True, check=True,
     )
     d = json.loads(proc.stdout)
+    d["candidate"] = name
+    d["net"] = net
     print(f"  {name}: {d['a_wins']}W/{d['b_wins']}L/{d['draws']}D  score={d['score_a']:.3f}  "
           f"Elo={d['elo_a']:+.1f}  nps={d['speed_a']['avg_nodes_per_move']:.0f} vs HC {d['speed_b']['avg_nodes_per_move']:.0f}")
     results.append((d["score_a"], d["elo_a"], name, net, d))
 
-results.sort(reverse=True)
+results.sort(key=lambda r: (r[0], r[1]), reverse=True)
 best_score, best_elo, best_name, best_net, _ = results[0]
 print(f"\\n==> Winner of screening: {best_name} (score={best_score:.3f}, Elo={best_elo:+.1f})")
 print(f"==> Running final acceptance match: {FINAL_GAMES} paired games @ {FINAL_TIME}s/move vs handcrafted AB...", flush=True)
@@ -395,9 +411,13 @@ print(f"\\nFINAL RESULT vs HANDCRAFTED: score {final_d['score_a']:.3f}  "
       f"95% CI [{ci[0]:.3f}, {ci[1]:.3f}]  Elo {final_d['elo_a']:+.1f}")
 
 BEST_OUT = os.path.join(WORK_DIR, "net_student_best.nnue")
-shutil.copyfile(best_net, BEST_OUT)
-with open(os.path.join(WORK_DIR, "final_match.json"), "w") as f:
-    json.dump({"winner": best_name, "screening": [r[4] for r in results], "final": final_d}, f, indent=2)
+shutil.copyfile(best_net, BEST_OUT + ".tmp")
+os.replace(BEST_OUT + ".tmp", BEST_OUT)
+final_json = os.path.join(WORK_DIR, "final_match.json")
+with open(final_json + ".tmp", "w") as f:
+    json.dump({"winner": best_name, "winner_net": best_net,
+               "screening": [r[4] for r in results], "final": final_d}, f, indent=2)
+os.replace(final_json + ".tmp", final_json)
 print("Saved best student network to:", BEST_OUT)
 """),
     md("## 8. Download Trained Student NNUE, Teacher Checkpoint & Curves"),

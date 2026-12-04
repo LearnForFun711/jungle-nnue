@@ -146,19 +146,19 @@ class TeacherReplayBuffer:
     def load(self, path: str) -> bool:
         if not os.path.exists(path):
             return False
-        d = np.load(path)
-        n = min(int(d["size"]), self.capacity)
-        self.boards[:n] = d["boards"][:n]
-        self.stms[:n] = d["stms"][:n]
-        self.plies[:n] = d["plies"][:n]
-        self.reps[:n] = d["reps"][:n]
-        self.results[:n] = d["results"][:n]
-        self.flags[:n] = d["flags"][:n]
-        self.root_wdl[:n] = d["root_wdl"][:n]
-        self.aux_mat[:n] = d["aux_mat"][:n]
-        self.policies[:n] = d["policies"][:n]
-        self.game_ids[:n] = d["game_ids"][:n]
-        self.size = n
-        self.write_pos = int(d["write_pos"]) % self.capacity
-        self.next_game_uid = int(d["next_game_uid"])
+        with np.load(path) as d:
+            n = min(int(d["size"]), self.capacity)
+            self.boards[:n] = d["boards"][:n]
+            self.stms[:n] = d["stms"][:n]
+            self.plies[:n] = d["plies"][:n]
+            self.reps[:n] = d["reps"][:n]
+            self.results[:n] = d["results"][:n]
+            self.flags[:n] = d["flags"][:n]
+            self.root_wdl[:n] = d["root_wdl"][:n]
+            self.aux_mat[:n] = d["aux_mat"][:n]
+            self.policies[:n] = d["policies"][:n]
+            self.game_ids[:n] = d["game_ids"][:n]
+            self.size = n
+            self.write_pos = int(d["write_pos"]) % self.capacity
+            self.next_game_uid = int(d["next_game_uid"])
         return True

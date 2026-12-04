@@ -683,42 +683,59 @@ Black piece.
 ## Layout
 
 ```
+docs/
+  POSTMORTEM_AND_V2.md  root-cause post-mortem and V2 AlphaZero -> Stockfish NNUE v4 design
 engine/
-  src/jungle.hpp      board, rules, move generation, Zobrist hashing
-  src/eval.hpp        handcrafted evaluation
-  src/mcts.hpp        PUCT MCTS teacher
-  src/nnue.hpp        int8 network: format, loading, inference
-  src/search.hpp      iterative-deepening alpha-beta with a transposition table
-  src/engine_api.hpp  one interface over alpha-beta and MCTS
-  tools/              selfplay, match, dump_moves, eval_nnue, nnue_check, bench,
-                      teacher_probe, nnue_ref
-  gpu/                the teacher, written so that it compiles as CUDA and as C++
-    jungle_gpu.cuh    bitboard move generator, the network's forward pass
-    jungle_mcts.cuh   the search, as a resumable state machine
-    jungle_game.cuh   the game loop, writing the engine's 68-byte records
-    jungle_gpu_cuda.cu  the CUDA launcher
-    gpu_selfplay.py   the driver and the auto-tuner
+  src/jungle.hpp        board, rules, move generation, Zobrist hashing
+  src/eval.hpp          handcrafted evaluation
+  src/mcts.hpp          legacy PUCT MCTS teacher
+  src/teacher_mcts.hpp  multi-threaded C++ Batched AlphaZero/KataGo MCTS engine
+  src/nnue.hpp          int16/int8 NNUE v3 & Stockfish SCReLU+PSQT v4 inference
+  src/search.hpp        iterative-deepening alpha-beta with a transposition table
+  src/engine_api.hpp    one interface over alpha-beta and MCTS
+  tools/                selfplay, match, dump_moves, eval_nnue, nnue_check, bench,
+                        teacher_probe, nnue_ref, game_check, jungle_api, teacher_mcts_api
+  gpu/                  legacy CUDA/C++ teacher
+    jungle_gpu.cuh      bitboard move generator, legacy v3 forward pass
+    jungle_mcts.cuh     resumable MCTS state machine
+    jungle_game.cuh     68-byte self-play game loop
+    jungle_gpu_cuda.cu  CUDA launcher
+    gpu_selfplay.py     driver and auto-tuner
+teacher/
+  model.py              SE-ResNet Policy (252) + WDL Value + KataGo Aux Score Teacher
+  mcts_bridge.py        ctypes bridge to libteacher_mcts with batched GPU inference
+  replay_buffer.py      sliding-window ring buffer with leakage-free game-level splits
+  train_teacher.py      AlphaZero/KataGo MCTS + RL Teacher training loop (A100 40GB)
+  generate_student_data.py  Teacher-guided quiet-flagged 72-byte .jbin shard generator
 train/
-  dataset.py          shard reader
-  model.py            quantisation-aware NNUE
-  train.py            training loop
-  export_nnue.py      export to the engine's binary format
+  dataset.py            .jbin (72-byte) and legacy .bin (68-byte) shard reader
+  model.py              legacy v3 quantisation-aware NNUE
+  model_v4.py           Stockfish NNUE v4 (SCReLU + PSQT, int16 FT / int8 hidden)
+  train.py              legacy v3 training loop
+  train_student.py      Stockfish NNUE v4 WDL power-2.5 Student training loop
+  export_nnue.py        export/load for NNUE v3 and v4 binary formats
+integration/
+  model7.py             drop-in Flask web backend adapter for libjungle + NNUE
+  test_model7.py        web backend integration test against backend/engine.py
 scripts/
-  verify_rules.py     C++ vs. reference rule check
-  verify_golden.py    C++ vs. recorded golden positions
-  verify_nnue.py      torch vs. C++ parity check
-  verify_notebook.py  every cell of the Colab notebooks parses
-  analyze_data.py     dataset quality report
-  package_data.py     pack the shards for a single upload
+  verify_rules.py       C++ vs. reference rule check
+  verify_golden.py      C++ vs. recorded golden positions
+  verify_nnue.py        PyTorch vs. C++ parity check (v3 & v4)
+  verify_notebook.py    every cell of the Colab notebooks parses
+  test_pipeline.py      end-to-end Teacher RL -> .jbin -> Student NNUE v4 test suite
+  analyze_data.py       dataset quality report
+  package_data.py       pack the shards for a single upload
   eval_teacher_quality.py  how well the teacher's values predict the outcome
   eval_teacher_configs.py  compare teacher configurations on the same positions
   eval_net_quality.py      how well a network predicts the outcome
   check_cuda_syntax.py     type-check the CUDA source without a CUDA toolkit
   gpu_selfplay_loop.sh     the GPU generator, in the background
-  verify_all.sh       everything the CI checks
+  verify_all.sh            everything the CI checks
+  make_colab_a100_notebook.py
   make_colab_notebook.py
   make_colab_rl_notebook.py
 colab/
+  alphazero_stockfish_a100.ipynb  end-to-end A100 40GB Teacher RL -> Student NNUE v4 notebook
   train_colab.ipynb
   rl_population.ipynb
 ```

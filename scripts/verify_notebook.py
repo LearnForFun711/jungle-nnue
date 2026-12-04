@@ -30,12 +30,17 @@ MAGIC_LINE = re.compile(r"^\s*(\!|%{1,2})")
 def strip_magics(source):
     """Turn a notebook cell into something ``ast.parse`` accepts."""
     out = []
+    in_magic_cont = False
     for line in source.splitlines():
-        if MAGIC_LINE.match(line):
+        if in_magic_cont:
+            in_magic_cont = line.rstrip().endswith("\\")
+            out.append("")
+        elif MAGIC_LINE.match(line):
             # Keep the indentation of a magic line so that a magic inside an
             # indented block does not break the parse of the lines after it.
             indent = len(line) - len(line.lstrip())
             out.append(" " * indent + "pass")
+            in_magic_cont = line.rstrip().endswith("\\")
         else:
             out.append(line)
     return "\n".join(out)
@@ -84,7 +89,7 @@ def main():
             checked += 1
             if tm is not None:
                 try:
-                    tm.transform_cell(source)
+                    ast.parse(tm.transform_cell(source))
                     continue
                 except Exception as exc:
                     errors.append((i, f"IPython transform: {exc}"))

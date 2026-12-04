@@ -114,7 +114,8 @@ class Model7AI(Model5AI):
         out_move = (ctypes.c_int * 4)()
         if banned:
             c_banned = (ctypes.c_int * len(banned))(*banned)
-            banned_cnt = len(banned) // 4
+            # The engine takes the number of (from, to) PAIRS.
+            banned_cnt = len(banned) // 2
         else:
             c_banned = None
             banned_cnt = 0
@@ -132,16 +133,16 @@ class Model7AI(Model5AI):
         # Safety net: the front end's rules have the last word.  If the
         # engine's move is not one of them, take a legal one instead --
         # a move the rules reject would leave the game stuck.
-        legal = {(tuple(m['from']), tuple(m['to'])) for m in engine.get_valid_moves()}
-        if ((fr, fc), (tr, tc)) not in legal:
+        legal = list(engine.get_valid_moves())
+        legal_keys = {(tuple(m['from']), tuple(m['to'])) for m in legal}
+        if ((fr, fc), (tr, tc)) not in legal_keys:
             print(f"Model 7: the engine's move {move} is not legal here, "
                   "picking a legal one instead")
-            for candidate in engine.get_valid_moves():
-                move = candidate
-                break
-            if move is None:
+            if not legal:
                 return None
-        engine.last_eval = out_move[2]
+            move = legal[0]
+        # Keep last_eval Red-relative, which is what app.py expects.
+        engine.last_eval = out_move[2] if engine.turn == 'r' else -out_move[2]
         print(f"Model 7 (neural): {time_ms}ms  move {move}  score {out_move[2]}  "
               f"nodes {out_move[3]}  banned {banned_cnt}")
         return move
@@ -163,13 +164,12 @@ class Model7AI(Model5AI):
         # The engine hashes the position *after* the move but with the turn
         # of the player who moved, so the hash of a candidate is built the
         # same way.
-        turn = engine.turn
         for mv in moves:
             (fr, fc), (tr, tc) = mv['from'], mv['to']
             piece, target = board[fr][fc], board[tr][tc]
             board[tr][tc] = piece
             board[fr][fc] = '.'
-            h = str(board) + turn
+            h = engine._get_board_hash() if hasattr(engine, "_get_board_hash") else (str(board) + engine.turn)
             board[fr][fc] = piece
             board[tr][tc] = target
             if engine.history.count(h) >= 2:

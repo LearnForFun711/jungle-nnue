@@ -11,8 +11,9 @@ Architecture (inspired by AlphaZero, KataGo, and Leela Chess Zero):
          (canonical_dir * 63 + canonical_from_sq) action space.
       2. WDL Value head: (B, 3) logits -> softmax (P_win, P_draw, P_loss).
          Expected value V = P_win - P_loss in [-1, 1].
-      3. Auxiliary material head: (B,) scalar in [-1, 1] predicting normalized
-         material balance (accelerates early trunk learning from scratch).
+      3. Auxiliary score head: (B,) scalar in [-1, 1] predicting the KataGo-style
+         final-game score/material margin from side-to-move's view (accelerates
+         early trunk learning from scratch).
 """
 import torch
 import torch.nn as nn
@@ -96,13 +97,13 @@ class JungleTeacherNet(nn.Module):
         self.pol_bn1 = nn.BatchNorm2d(32)
         self.pol_conv2 = nn.Conv2d(32, 4, 1, bias=True)
 
-        # Value (WDL + Aux material) head: global mean+max + spatial conv
+        # Value (WDL + Aux score margin) head: global mean+max + spatial conv
         self.val_conv = nn.Conv2d(channels, 16, 1, bias=False)
         self.val_bn = nn.BatchNorm2d(16)
         val_in = 16 * NUM_SQ + channels * 2
         self.val_fc1 = nn.Linear(val_in, 256)
         self.wdl_head = nn.Linear(256, 3)       # [win, draw, loss] logits
-        self.aux_head = nn.Linear(256, 1)       # normalized material in [-1, 1]
+        self.aux_head = nn.Linear(256, 1)       # KataGo-style final score/material margin in [-1, 1]
 
         # Initialize final heads small so initial policy is near-uniform and
         # initial WDL is balanced (critical for stable RL from scratch).

@@ -135,6 +135,62 @@ def elo_from_score(score: float) -> float:
     return -400.0 * math.log10(1.0 / score - 1.0)
 
 
+def compute_iter_train_steps(buf_size: int, max_steps: int, batch_size: int,
+                             max_epochs_per_iter: float = 2.0) -> int:
+    """Cap early-iteration gradient steps based on current replay buffer size.
+
+    Prevents iteration 1 (when the buffer holds only ~20k-50k random-play
+    positions) from running 6-10 full epochs over pure random noise, while
+    restoring full `max_steps` once the buffer fills and preserving small
+    smoke-preset step counts.
+    """
+    max_steps = max(1, int(max_steps))
+    if max_epochs_per_iter <= 0.0:
+        return max_steps
+    min_steps = min(max_steps, 10)
+    cap = int(round(float(max_epochs_per_iter) * float(max(0, buf_size)) / float(max(1, batch_size))))
+    return max(1, min(max_steps, max(min_steps, cap)))
+
+
+def compute_iter_lr(it: int, total_iters: int, base_lr: float,
+                    min_lr_frac: float, warmup_iters: int = -1) -> float:
+    """Gentle linear warmup over early iterations followed by cosine decay.
+
+    When `warmup_iters < 0` (auto), uses `min(3, max(1, total_iters // 4))`,
+    so short smoke runs (`total_iters < 8`) start at `base_lr` while full A100
+    runs (`total_iters = 25..60`) warm up smoothly across iterations 1..3.
+    """
+    total_iters = max(1, int(total_iters))
+    if warmup_iters < 0:
+        warmup_iters = min(3, max(1, total_iters // 4))
+    warmup_iters = max(1, min(int(warmup_iters), total_iters))
+    if it < warmup_iters:
+        return float(base_lr) * (float(it) / float(warmup_iters))
+    prog = (it - warmup_iters) / max(1, total_iters - warmup_iters)
+    prog = min(1.0, max(0.0, prog))
+    return float(base_lr) * (
+        min_lr_frac + (1.0 - min_lr_frac) * 0.5 * (1.0 + math.cos(math.pi * prog))
+    )
+
+
+def _atomic_write_json(path: str, payload: dict):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp_path = path + ".tmp"
+    try:
+        with open(tmp_path, "w") as f:
+            json.dump(payload, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def build_batch_tensors(buf: TeacherReplayBuffer, idx: np.ndarray,
                         max_ply: int, device, augment: bool,
                         rng: np.random.Generator, mcts_wdl_weight: float):
@@ -222,7 +278,8 @@ def train_iteration(model: JungleTeacherNet, opt, buf: TeacherReplayBuffer,
     rng = np.random.default_rng(seed)
 
     model.train()
-    tr_pol = tr_wdl = tr_aux = 0.0
+    tr_pol_sum = tr_pol_weight = 0.0
+    tr_wdl = tr_aux = 0.0
     for _ in range(steps):
         pick = tr_idx[rng.integers(0, len(tr_idx), size=min(batch_size, len(tr_idx)))]
         obs, mask, pol_t, wdl_t, aux_t, pol_w = build_batch_tensors(
@@ -236,14 +293,18 @@ def train_iteration(model: JungleTeacherNet, opt, buf: TeacherReplayBuffer,
         total.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
         opt.step()
-        tr_pol += float(pol_l.item())
+        pw_sum = float(pol_w.sum().item())
+        if pw_sum > 0.0:
+            tr_pol_sum += float(pol_l.item()) * max(pw_sum, 1.0)
+            tr_pol_weight += pw_sum
         tr_wdl += float(wdl_l.item())
         tr_aux += float(aux_l.item())
 
     # Game-level validation (no leakage).
     model.eval()
-    va_pol = va_wdl = va_aux = 0.0
-    va_batches = 0
+    va_pol_sum = va_pol_weight = 0.0
+    va_wdl_sum = va_aux_sum = 0.0
+    va_samples = 0
     val_preds, val_res = [], []
     with torch.no_grad():
         for i in range(0, min(len(va_idx), 16384), batch_size):
@@ -257,10 +318,14 @@ def train_iteration(model: JungleTeacherNet, opt, buf: TeacherReplayBuffer,
             _, pol_l, wdl_l, aux_l, wdl_logits = compute_teacher_losses(
                 model, obs, mask, pol_t, wdl_t, aux_t, pol_w, use_amp=use_amp
             )
-            va_pol += float(pol_l.item())
-            va_wdl += float(wdl_l.item())
-            va_aux += float(aux_l.item())
-            va_batches += 1
+            bs = len(sub)
+            pw_sum = float(pol_w.sum().item())
+            if pw_sum > 0.0:
+                va_pol_sum += float(pol_l.item()) * max(pw_sum, 1.0)
+                va_pol_weight += pw_sum
+            va_wdl_sum += float(wdl_l.item()) * bs
+            va_aux_sum += float(aux_l.item()) * bs
+            va_samples += bs
             wdl_p = F.softmax(wdl_logits, dim=-1)
             v_pred = (wdl_p[:, 0] - wdl_p[:, 2]).cpu().numpy()
             val_preds.append(v_pred)
@@ -273,14 +338,14 @@ def train_iteration(model: JungleTeacherNet, opt, buf: TeacherReplayBuffer,
         if vp.std() > 1e-6 and vr.std() > 1e-6:
             corr = float(np.corrcoef(vp, vr)[0, 1])
 
-    nb = max(1, va_batches)
+    ns = max(1, va_samples)
     return {
-        "train_pol_loss": tr_pol / max(1, steps),
+        "train_pol_loss": (tr_pol_sum / tr_pol_weight) if tr_pol_weight > 0.0 else 0.0,
         "train_wdl_loss": tr_wdl / max(1, steps),
         "train_aux_loss": tr_aux / max(1, steps),
-        "val_pol_loss": va_pol / nb,
-        "val_wdl_loss": va_wdl / nb,
-        "val_aux_loss": va_aux / nb,
+        "val_pol_loss": (va_pol_sum / va_pol_weight) if va_pol_weight > 0.0 else 0.0,
+        "val_wdl_loss": va_wdl_sum / ns,
+        "val_aux_loss": va_aux_sum / ns,
         "val_corr_outcome": corr,
     }
 
@@ -322,6 +387,10 @@ def main():
     ap.add_argument("--batch-size", type=int, default=0)
     ap.add_argument("--lr", type=float, default=0.0)
     ap.add_argument("--min-lr-frac", type=float, default=0.10)
+    ap.add_argument("--warmup-iters", type=int, default=-1,
+                    help="early LR warmup iterations (-1 = auto)")
+    ap.add_argument("--max-epochs-per-iter", type=float, default=2.0,
+                    help="cap early-iter gradient steps to this many buffer passes (0 disables)")
     ap.add_argument("--mcts-wdl-weight", type=float, default=0.20)
     ap.add_argument("--max-ply", type=int, default=200)
     ap.add_argument("--arena-every", type=int, default=-1)
@@ -447,10 +516,10 @@ def main():
 
     for it in range(start_iter + 1, total_iters + 1):
         it_t0 = time.time()
-        # Cosine learning-rate schedule across iterations.
-        prog = (it - 1) / max(1, total_iters - 1)
-        lr_now = cfg["lr"] * (
-            args.min_lr_frac + (1.0 - args.min_lr_frac) * 0.5 * (1.0 + math.cos(math.pi * prog))
+        # Early LR warmup + cosine decay schedule across iterations.
+        lr_now = compute_iter_lr(
+            it, total_iters, cfg["lr"], args.min_lr_frac,
+            warmup_iters=args.warmup_iters,
         )
         for g in opt.param_groups:
             g["lr"] = lr_now
@@ -499,13 +568,21 @@ def main():
         )
         if sp_stats["resign_checked_games"] > 0:
             fr = sp_stats["false_resign_games"] / sp_stats["resign_checked_games"]
-            print(f"    resign check: {sp_stats['false_resign_games']}/{sp_stats['resign_checked_games']} ({fr*100:.1f}% false)", flush=True)
+            print(
+                f"    resign check: {sp_stats['false_resign_games']}/"
+                f"{sp_stats['resign_checked_games']} ({fr * 100:.1f}% false)",
+                flush=True,
+            )
 
         # 2. Train candidate Teacher on sliding-window replay buffer.
         tr_t0 = time.time()
+        eff_steps = compute_iter_train_steps(
+            buf.size, cfg["train_steps"], cfg["batch_size"],
+            max_epochs_per_iter=args.max_epochs_per_iter,
+        )
         metrics = train_iteration(
             model, opt, buf,
-            steps=cfg["train_steps"],
+            steps=eff_steps,
             batch_size=cfg["batch_size"],
             max_ply=args.max_ply,
             mcts_wdl_weight=args.mcts_wdl_weight,
@@ -516,7 +593,7 @@ def main():
         )
         tr_sec = time.time() - tr_t0
         print(
-            f"    train ({tr_sec:.1f}s, lr={lr_now:.2e}): "
+            f"    train ({tr_sec:.1f}s, steps={eff_steps}, lr={lr_now:.2e}): "
             f"pol={metrics['train_pol_loss']:.3f}/{metrics['val_pol_loss']:.3f}  "
             f"wdl={metrics['train_wdl_loss']:.3f}/{metrics['val_wdl_loss']:.3f}  "
             f"aux={metrics['train_aux_loss']:.3f}  "
@@ -527,6 +604,7 @@ def main():
         rec = {
             "iteration": it,
             "lr": lr_now,
+            "train_steps": eff_steps,
             "buffer_size": buf.size,
             "selfplay_seconds": round(sp_sec, 2),
             "evals_per_second": round(evals_s, 1),
@@ -637,8 +715,10 @@ def main():
         history.append(rec)
 
         save_checkpoint(latest_path, model, opt, it, best_elo, history)
-        with open(hist_path, "w") as f:
-            json.dump({"preset": args.preset, "config": cfg, "history": history}, f, indent=2)
+        _atomic_write_json(
+            hist_path,
+            {"preset": args.preset, "config": cfg, "history": history},
+        )
         if args.save_buffer and (it % 5 == 0 or it == total_iters):
             buf.save(buf_path)
 

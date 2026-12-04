@@ -25,7 +25,6 @@ import argparse
 import json
 import os
 import sys
-import time
 
 import numpy as np
 import torch
@@ -140,25 +139,37 @@ def main():
     quiet_count = 0
     sum_q = sum_qq = sum_r = sum_rr = sum_qr = 0.0
 
-    with open(args.out, "wb") as f:
-        def on_chunk(chunk: np.ndarray):
-            nonlocal total_written, quiet_count, sum_q, sum_qq, sum_r, sum_rr, sum_qr
-            packed = pack_samples_to_jbin(chunk)
-            f.write(packed.tobytes())
-            total_written += len(packed)
-            quiet_count += int(((packed["flags"] & 3) == 0).sum())
-            q = packed["teacher_q"].astype(np.float64) / 10000.0
-            r = packed["result"].astype(np.float64)
-            sum_q += float(q.sum())
-            sum_qq += float((q * q).sum())
-            sum_r += float(r.sum())
-            sum_rr += float((r * r).sum())
-            sum_qr += float((q * r).sum())
+    tmp_path = args.out + ".tmp"
+    try:
+        with open(tmp_path, "wb") as f:
+            def on_chunk(chunk: np.ndarray):
+                nonlocal total_written, quiet_count, sum_q, sum_qq, sum_r, sum_rr, sum_qr
+                packed = pack_samples_to_jbin(chunk)
+                f.write(packed.tobytes())
+                total_written += len(packed)
+                quiet_count += int(((packed["flags"] & 3) == 0).sum())
+                q = packed["teacher_q"].astype(np.float64) / 10000.0
+                r = packed["result"].astype(np.float64)
+                sum_q += float(q.sum())
+                sum_qq += float((q * q).sum())
+                sum_r += float(r.sum())
+                sum_rr += float((r * r).sum())
+                sum_qr += float((q * r).sum())
 
-        _, stats, elapsed = run_batched_games(
-            model, cfg, device, use_amp=use_amp,
-            collect_samples=True, on_samples=on_chunk,
-        )
+            _, stats, elapsed = run_batched_games(
+                model, cfg, device, use_amp=use_amp,
+                collect_samples=True, on_samples=on_chunk,
+            )
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, args.out)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
     corr = 0.0
     if total_written > 2:

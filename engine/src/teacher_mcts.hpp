@@ -87,7 +87,7 @@ struct TeacherSample {
     uint8_t  pad[2];
     float    root_q;
     float    root_wdl[3];     // (win, draw, loss) from stm's view
-    float    aux_material;    // normalized material balance in [-1, 1] from stm's view
+    float    aux_material;    // KataGo-style final-game score/material margin in [-1, 1] from stm's view
     float    policy[NUM_ACTIONS];
 };
 

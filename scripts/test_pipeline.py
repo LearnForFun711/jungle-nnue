@@ -6,11 +6,13 @@ Run:
     python3 scripts/test_pipeline.py
 """
 import ctypes
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import types
 
 import numpy as np
 import torch
@@ -27,6 +29,7 @@ from teacher.mcts_bridge import (  # noqa: E402
     BOARD_W,
     CTeacherStats,
     OBS_CHANNELS,
+    SAMPLE_DTYPE,
     encode_boards_cpp,
     legal_masks_cpp,
     load_teacher_lib,
@@ -39,7 +42,11 @@ from teacher.model import (  # noqa: E402
     flip_horizontal_batch,
 )
 from teacher.replay_buffer import TeacherReplayBuffer  # noqa: E402
-from teacher.generate_student_data import JBIN_DTYPE, pack_samples_to_jbin  # noqa: E402
+from teacher.train_teacher import (  # noqa: E402
+    compute_iter_lr,
+    compute_iter_train_steps,
+    train_iteration,
+)
 from dataset import load_student_shards, split_by_games  # noqa: E402
 from export_nnue import load_nnue  # noqa: E402
 from model_v4 import (  # noqa: E402
@@ -50,7 +57,7 @@ from model_v4 import (  # noqa: E402
 
 
 def test_action_bijection():
-    print("[1/8] Testing 252-action bijection & move_is_legal across 200 random games...")
+    print("[1/10] Testing 252-action bijection & move_is_legal across 200 random games...")
     lib = load_teacher_lib()
     errs = lib.tmcts_verify_action_bijection(200, 100, 20261204)
     assert errs == 0, f"action bijection failed with {errs} errors!"
@@ -58,7 +65,7 @@ def test_action_bijection():
 
 
 def test_horizontal_symmetry_parity():
-    print("[2/8] Testing exact horizontal mirror symmetry (C++ obs/mask vs PyTorch flip)...")
+    print("[2/10] Testing exact horizontal mirror symmetry (C++ obs/mask vs PyTorch flip)...")
     # Start position + a handful of random mid-game boards.
     rng = np.random.default_rng(7)
     boards = np.zeros((32, 63), dtype=np.uint8)
@@ -90,7 +97,7 @@ def test_horizontal_symmetry_parity():
 
 
 def test_tactical_one_move_den_win():
-    print("[3/8] Testing MCTS immediate 1-move den-entry solver, sims=1 policy, and small max_batch...")
+    print("[3/10] Testing MCTS immediate 1-move den-entry solver, sims=1 policy, and small max_batch...")
     # 1. Verify exact den-entry action mapping.
     board = np.zeros((1, 63), dtype=np.uint8)
     board[0, 2] = 1   # Red Rat at (0,2), next to Black den (0,3)
@@ -184,7 +191,7 @@ def test_tactical_one_move_den_win():
 
 
 def test_teacher_rl_smoke():
-    print("[4/8] Testing AlphaZero/KataGo Teacher RL end-to-end (selfplay -> train -> arena -> vs HC)...")
+    print("[4/10] Testing AlphaZero/KataGo Teacher RL end-to-end (selfplay -> train -> arena -> vs HC)...")
     with tempfile.TemporaryDirectory() as tmp:
         # Test with arena_every=5 over 2 iters to prove iter 1 immediately updates
         # best_teacher.pt (not stuck on untrained random init) AND resume restores optimizer state!
@@ -200,8 +207,14 @@ def test_teacher_rl_smoke():
             raise AssertionError(f"train_teacher.py failed with rc={proc.returncode}")
         best_p = os.path.join(tmp, "best_teacher.pt")
         latest_p = os.path.join(tmp, "latest_teacher.pt")
+        hist_p = os.path.join(tmp, "teacher_history.json")
         assert os.path.exists(best_p) and os.path.exists(latest_p)
-        assert os.path.exists(os.path.join(tmp, "teacher_history.json"))
+        assert os.path.exists(hist_p)
+        assert not os.path.exists(hist_p + ".tmp")
+        with open(hist_p) as f:
+            hist_data = json.load(f)
+        assert len(hist_data["history"]) == 2
+        assert all("train_steps" in rec for rec in hist_data["history"])
         bck = torch.load(best_p, map_location="cpu", weights_only=False)
         assert int(bck["iteration"]) >= 1, f"best_teacher.pt stayed at iter {bck['iteration']}!"
 
@@ -220,7 +233,7 @@ def test_teacher_rl_smoke():
 
 
 def test_distill_data_and_student_training():
-    print("[5/8] Testing Teacher data generation (.jbin) -> Stockfish NNUE v4 training -> C++ parity...")
+    print("[5/10] Testing Teacher data generation (.jbin) -> Stockfish NNUE v4 training -> C++ parity...")
     with tempfile.TemporaryDirectory() as tmp:
         # 1. Create a tiny teacher checkpoint.
         t_ckpt = os.path.join(tmp, "teacher.pt")
@@ -241,6 +254,26 @@ def test_distill_data_and_student_training():
         )
         assert proc.returncode == 0, f"generate_student_data failed:\n{proc.stdout}\n{proc.stderr}"
         assert os.path.getsize(jbin_path) > 0 and os.path.getsize(jbin_path) % 72 == 0
+        assert not os.path.exists(jbin_path + ".tmp")
+
+        # 2b. Verify interrupted/failed shard generation NEVER leaves a partial .jbin or .tmp!
+        fail_out = os.path.join(tmp, "interrupted.jbin")
+        fail_script = (
+            "import sys, numpy as np\n"
+            f"sys.path.insert(0, {ROOT!r})\n"
+            "import teacher.generate_student_data as gsd\n"
+            "from teacher.mcts_bridge import SAMPLE_DTYPE\n"
+            "def boom(model, cfg, device, use_amp=False, collect_samples=True, on_samples=None):\n"
+            "    on_samples(np.zeros(4, dtype=SAMPLE_DTYPE))\n"
+            "    raise RuntimeError('simulated Colab disconnect')\n"
+            "gsd.run_batched_games = boom\n"
+            f"sys.argv = ['generate_student_data.py', '--teacher', {t_ckpt!r}, '--out', {fail_out!r}, '--games', '2']\n"
+            "gsd.main()\n"
+        )
+        proc_fail = subprocess.run([sys.executable, "-c", fail_script], capture_output=True, text=True, cwd=ROOT)
+        assert proc_fail.returncode != 0
+        assert not os.path.exists(fail_out), "interrupted shard left a partial .jbin file!"
+        assert not os.path.exists(fail_out + ".tmp"), "interrupted shard leaked .tmp file!"
 
         # 3. Verify game-level split has ZERO game-ID overlap.
         ds = load_student_shards(jbin_path, skip_tactical=True, skip_random=True)
@@ -278,7 +311,7 @@ def test_distill_data_and_student_training():
         print("      PASS (all weights, biases, and PSQT trained cleanly; zero game leakage)")
 
         # 5. Verify bit-exact PyTorch <-> C++ forward pass parity!
-        print("[6/8] Testing Stockfish NNUE v4 bit-exact PyTorch <-> C++ parity & roundtrip...")
+        print("[6/10] Testing Stockfish NNUE v4 bit-exact PyTorch <-> C++ parity & roundtrip...")
         verify_net = os.path.join(tmp, "verify_v4.nnue")
         proc3 = subprocess.run(
             [
@@ -303,7 +336,7 @@ def test_distill_data_and_student_training():
         print(f"      PASS ({proc3.stdout.strip().splitlines()[-1]}; roundtrip max diff {diff_rt:.6f})")
 
         # 6. Verify C++ incremental accumulators (including PSQT!) match full refresh!
-        print("[7/8] Testing C++ incremental accumulators + game_check + paired match with NNUE v4...")
+        print("[7/10] Testing C++ incremental accumulators + game_check + paired match with NNUE v4...")
         proc4 = subprocess.run(
             [os.path.join(ROOT, "engine", "build", "nnue_check"), best_nnue, "20", "80"],
             capture_output=True, text=True, cwd=ROOT,
@@ -340,24 +373,35 @@ def test_distill_data_and_student_training():
         )
         assert proc6c.returncode != 0, "match --nnue silently accepted a nonexistent network path!"
 
-        # Verify tiny --budget-minutes exits cleanly without UnboundLocalError.
+        # Verify tiny --budget-minutes exits cleanly and exports all consistent artifacts.
+        tiny_dir = os.path.join(tmp, "tiny_budget")
         proc_tiny = subprocess.run(
             [sys.executable, os.path.join(ROOT, "train", "train_student.py"),
-             "--data", jbin_path, "--out", os.path.join(tmp, "tiny_budget"),
+             "--data", jbin_path, "--out", tiny_dir,
              "--ft-hidden", "32", "--h1", "16", "--h2", "16",
              "--budget-minutes", "1e-9", "--batch", "64"],
             capture_output=True, text=True, cwd=ROOT,
         )
         assert proc_tiny.returncode == 0, f"train_student tiny budget failed:\n{proc_tiny.stderr}"
+        for fname in (
+            "best.pt", "best_student.nnue",
+            "best_corr.pt", "best_student_corr.nnue",
+            "last.pt", "history.json",
+        ):
+            fp = os.path.join(tiny_dir, fname)
+            assert os.path.exists(fp), f"tiny budget missing {fname}"
+            assert not os.path.exists(fp + ".tmp"), f"tiny budget leaked {fname}.tmp"
+        with open(os.path.join(tiny_dir, "history.json")) as f:
+            tiny_hist = json.load(f)
+        assert len(tiny_hist["curve"]) >= 1
         print("      PASS (nnue_check, game_check, match --nnue, and edge budgets all passed for NNUE v4)")
 
 
 def test_replay_buffer_wraparound():
-    print("[8/8] Testing replay buffer wraparound, zero cross-iter val leakage, save/load, and legacy v3 bias training...")
+    print("[8/10] Testing replay buffer wraparound, zero cross-iter val leakage, save/load, and legacy v3 bias training...")
     with tempfile.TemporaryDirectory() as tmp:
         # Test replay buffer wraparound past capacity + cross-iteration val stability.
         buf = TeacherReplayBuffer(capacity=200)
-        from teacher.mcts_bridge import SAMPLE_DTYPE
         s_init = np.zeros(120, dtype=SAMPLE_DTYPE)
         for g in range(30):
             s_init[g * 4:(g + 1) * 4]["ply"] = np.arange(4, dtype=np.uint16)
@@ -417,6 +461,166 @@ def test_replay_buffer_wraparound():
     print("      PASS (buffer wraparound/save/load + legacy v3 bias optimization verified)")
 
 
+def test_teacher_schedule_and_val_weighting():
+    print("[9/10] Testing Teacher early-iter step cap, LR warmup, and weighted val_pol_loss...")
+    # 1. Step capping: preserve smoke, cap early A100 iter-1 noise, restore full steps once filled.
+    assert compute_iter_train_steps(500, max_steps=10, batch_size=64) == 10
+    assert compute_iter_train_steps(100, max_steps=10, batch_size=64) == 10
+    fast_iter1 = compute_iter_train_steps(25_000, max_steps=200, batch_size=1024)
+    assert 30 <= fast_iter1 <= 65, f"unexpected a100-fast iter-1 steps: {fast_iter1}"
+    assert compute_iter_train_steps(200_000, max_steps=200, batch_size=1024) == 200
+    strong_iter1 = compute_iter_train_steps(50_000, max_steps=300, batch_size=1024)
+    assert 70 <= strong_iter1 <= 120, f"unexpected a100-strong iter-1 steps: {strong_iter1}"
+    assert compute_iter_train_steps(250_000, max_steps=300, batch_size=1024) == 300
+    assert compute_iter_train_steps(10_000, max_steps=200, batch_size=1024, max_epochs_per_iter=0.0) == 200
+
+    # 2. Gentle LR warmup + cosine decay.
+    assert abs(compute_iter_lr(1, 1, 1.5e-3, 0.1) - 1.5e-3) < 1e-12
+    assert abs(compute_iter_lr(1, 2, 1.5e-3, 0.1) - 1.5e-3) < 1e-12
+    assert abs(compute_iter_lr(2, 2, 1.5e-3, 0.1) - 1.5e-4) < 1e-12
+    lrs_fast = [compute_iter_lr(it, 25, 1.5e-3, 0.1) for it in range(1, 26)]
+    assert lrs_fast[0] < lrs_fast[1] < lrs_fast[2]
+    assert abs(lrs_fast[2] - 1.5e-3) < 1e-12
+    assert abs(lrs_fast[-1] - 1.5e-4) < 1e-12
+    assert all(lrs_fast[i] >= lrs_fast[i + 1] - 1e-12 for i in range(2, len(lrs_fast) - 1))
+
+    # 3. val_pol_loss weighting invariant to batch size even when trailing val batches
+    #    have 0 full-search samples!
+    buf = TeacherReplayBuffer(capacity=160)
+    samples = np.zeros(120, dtype=SAMPLE_DTYPE)
+    for g in range(30):
+        sl = slice(g * 4, (g + 1) * 4)
+        samples[sl]["ply"] = np.arange(4, dtype=np.uint16)
+        samples[sl]["board"][:, 56] = 1   # Red Rat at (8,0)
+        samples[sl]["board"][:, 6] = 9    # Black Rat at (0,6)
+        samples[sl]["stm"] = np.array([0, 1, 0, 1], dtype=np.uint8)
+        samples[sl]["game_result"] = np.array([1, -1, 1, -1], dtype=np.int8)
+        samples[sl]["root_wdl"] = np.array([0.7, 0.1, 0.2], dtype=np.float32)
+    masks = legal_masks_cpp(samples["board"], samples["stm"])
+    for i in range(len(samples)):
+        legal_idx = np.flatnonzero(masks[i])
+        samples["policy"][i, legal_idx[0]] = 1.0
+    buf.add_samples(samples)
+
+    _, va_idx = buf.split_train_val_indices(val_frac=0.05, seed=42)
+    assert len(va_idx) >= 4
+    # Put full-search flags ONLY on the first 2 validation positions; leave trailing val positions 0.
+    buf.flags[:] = 0
+    buf.flags[va_idx[:2]] = 1
+
+    model = build_teacher("tiny")
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    m_small = train_iteration(
+        model, opt, buf, steps=0, batch_size=2, max_ply=200,
+        mcts_wdl_weight=0.2, device=torch.device("cpu"), use_amp=False, seed=1, val_seed=42,
+    )
+    m_full = train_iteration(
+        model, opt, buf, steps=0, batch_size=1024, max_ply=200,
+        mcts_wdl_weight=0.2, device=torch.device("cpu"), use_amp=False, seed=1, val_seed=42,
+    )
+    assert m_full["val_pol_loss"] > 0.0
+    assert abs(m_small["val_pol_loss"] - m_full["val_pol_loss"]) < 1e-5, (
+        f"val_pol_loss biased by empty trailing batch: small={m_small['val_pol_loss']} vs full={m_full['val_pol_loss']}"
+    )
+    assert abs(m_small["val_wdl_loss"] - m_full["val_wdl_loss"]) < 1e-5
+    assert abs(m_small["val_aux_loss"] - m_full["val_aux_loss"]) < 1e-5
+
+    # Edge case: 0 full-search samples anywhere in val returns 0.0 cleanly (no NaN).
+    buf.flags[:] = 0
+    m_zero = train_iteration(
+        model, opt, buf, steps=0, batch_size=2, max_ply=200,
+        mcts_wdl_weight=0.2, device=torch.device("cpu"), use_amp=False, seed=1, val_seed=42,
+    )
+    assert m_zero["val_pol_loss"] == 0.0
+    print("      PASS (step cap, warmup/cosine LR, and weighted val_pol_loss verified)")
+
+
+def test_web_integration_model7():
+    print("[10/10] Testing integration/model7.py banned pair count, repetition hashing, and Red-relative last_eval...")
+    # Load integration/model7.py with a lightweight stub for model5 so this test runs standalone in CI.
+    fake_m5 = types.ModuleType("model5")
+
+    class _StubModel5:
+        def get_move(self, engine, max_time=3.0):
+            return {"from": [0, 0], "to": [0, 1]}
+
+    fake_m5.Model5AI = _StubModel5
+    prev_m5 = sys.modules.get("model5")
+    sys.modules["model5"] = fake_m5
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "integration_model7_test", os.path.join(ROOT, "integration", "model7.py")
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        if prev_m5 is None:
+            sys.modules.pop("model5", None)
+        else:
+            sys.modules["model5"] = prev_m5
+
+    ai = mod.Model7AI.__new__(mod.Model7AI)
+    ai.net_path = "/tmp/fake.nnue"
+    captured = {}
+
+    class _FakeLib:
+        def jungle_get_best_move_nnue_ex(self, c_board, turn_int, move_count, time_ms,
+                                         net_path, c_banned, banned_cnt, out_move):
+            captured["banned_cnt"] = banned_cnt
+            captured["banned_vals"] = [c_banned[i] for i in range(banned_cnt * 2)] if c_banned else []
+            out_move[0] = 6 * 7 + 4
+            out_move[1] = 6 * 7 + 3
+            out_move[2] = 250
+            out_move[3] = 100
+            return 1
+
+    ai.lib = _FakeLib()
+
+    class _FakeEngine:
+        def __init__(self, turn):
+            self.board = [["." for _ in range(7)] for _ in range(9)]
+            self.board[6][4] = "r5"
+            self.board[2][2] = "b5"
+            self.turn = turn
+            self.move_history = []
+            self.history = []
+            self.last_eval = 0
+
+        def _get_board_hash(self):
+            return "/".join("".join(row) for row in self.board) + self.turn
+
+        def get_valid_moves(self):
+            return [
+                {"from": [6, 4], "to": [6, 3]},
+                {"from": [6, 4], "to": [5, 4]},
+            ]
+
+    # Case 1: 1 repeating move => len(banned)==2 => banned_cnt MUST be 1 (not 0 from old //4 bug).
+    eng_r = _FakeEngine("r")
+    eng_r.board[6][4], eng_r.board[5][4] = ".", "r5"
+    rep_hash = eng_r._get_board_hash()
+    eng_r.board[6][4], eng_r.board[5][4] = "r5", "."
+    eng_r.history = [rep_hash, rep_hash]
+
+    mv_r = ai.get_move(eng_r, max_time=0.1)
+    assert mv_r == {"from": [6, 4], "to": [6, 3]}
+    assert captured["banned_cnt"] == 1, f"expected banned_cnt=1, got {captured['banned_cnt']}"
+    assert captured["banned_vals"] == [6 * 7 + 4, 5 * 7 + 4]
+    assert eng_r.last_eval == 250, f"expected Red-relative +250 on Red turn, got {eng_r.last_eval}"
+
+    # Case 2: Black turn with engine score +250 (good for Black) => last_eval MUST be -250 (Red-relative).
+    eng_b = _FakeEngine("b")
+    mv_b = ai.get_move(eng_b, max_time=0.1)
+    assert mv_b == {"from": [6, 4], "to": [6, 3]}
+    assert eng_b.last_eval == -250, f"expected Red-relative -250 on Black turn, got {eng_b.last_eval}"
+
+    # Case 3: Illegal move returned when no legal moves exist => must return None cleanly.
+    eng_empty = _FakeEngine("r")
+    eng_empty.get_valid_moves = lambda: []
+    assert ai.get_move(eng_empty, max_time=0.1) is None
+    print("      PASS (banned_cnt pair count, _get_board_hash repetition, Red-relative last_eval, empty-legal guard)")
+
+
 def main():
     test_action_bijection()
     test_horizontal_symmetry_parity()
@@ -424,7 +628,9 @@ def main():
     test_teacher_rl_smoke()
     test_distill_data_and_student_training()
     test_replay_buffer_wraparound()
-    print("\n=== ALL 8 PIPELINE TEST SUITES PASSED ===")
+    test_teacher_schedule_and_val_weighting()
+    test_web_integration_model7()
+    print("\n=== ALL 10 PIPELINE TEST SUITES PASSED ===")
     return 0
 
 
